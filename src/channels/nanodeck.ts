@@ -1,0 +1,381 @@
+/**
+ * Nanodeck channel — the Nanodeck web chat UI as a private, single-user chat.
+ *
+ * The adapter dials OUT to the Nanodeck bridge over WebSocket (the bridge never
+ * connects in) and speaks the bridge↔adapter protocol v1 (docs/PROTOCOL.md in
+ * the nanodeck repo):
+ *
+ *   bridge → adapter  user_message {id, timestamp, text}   (at-least-once)
+ *   adapter → bridge  ack {id}                              (message taken in charge)
+ *   adapter → bridge  agent_message {id, timestamp, text}
+ *   bridge → adapter  ack {id}                              (agent_message stored)
+ *   both ways         ping / pong (JSON), plus native WS ping frames
+ *   bridge → adapter  error {code, message, id?}            (never closes the socket)
+ *
+ * Configuration (env or `.env`; the channel stays disabled, silently, if either
+ * is missing):
+ *   NANODECK_ADAPTER_URL    e.g. ws://192.168.178.15:8788/ws/adapter
+ *   NANODECK_ADAPTER_TOKEN  sent as `Authorization: Bearer <token>`. Never logged.
+ *
+ * One user, one chat: the whole channel is a single private conversation with
+ * platform_id `main`; every inbound message is attributed to `nanodeck:gianluca`.
+ * The socket is token-authenticated, so senders are trusted ('public').
+ *
+ * Text only for now. `attachment`, `choice`, `card` and `voice` frames (phase 3)
+ * and non-text agent output are ignored with a debug log, never a crash.
+ *
+ * Reliability:
+ *  - Reconnects with exponential backoff (+ jitter); the counter resets once a
+ *    connection has stayed up for `stableMs`, so a bridge that keeps kicking us
+ *    (close code 4000 "replaced") does not turn into a 1s reconnect storm.
+ *  - The bridge redelivers every un-acked user_message after reconnect, so
+ *    inbound is deduplicated by id. A message is acked only after the host has
+ *    accepted it; if the host throws, no ack is sent and the bridge retries.
+ *  - deliver() throws while disconnected, which puts the outbound row on the
+ *    host's delivery retry path instead of silently dropping it. agent_message
+ *    ids derive from the host's deliveryId, so a retry is idempotent on the bridge.
+ */
+import { randomUUID } from 'crypto';
+
+import WebSocket from 'ws';
+
+import { envValue } from '../env.js';
+import { log } from '../log.js';
+import type { ChannelAdapter, ChannelDefaults, ChannelSetup, OutboundMessage } from './adapter.js';
+import { registerChannelAdapter } from './channel-registry.js';
+
+export const NANODECK_URL_ENV = 'NANODECK_ADAPTER_URL';
+export const NANODECK_TOKEN_ENV = 'NANODECK_ADAPTER_TOKEN';
+
+/** The single private chat. */
+export const PLATFORM_ID = 'main';
+const SENDER_NAME = 'Gianluca';
+const SENDER_ID = 'nanodeck:gianluca';
+
+/** Protocol limits. */
+const MAX_FRAME_BYTES = 64 * 1024;
+const MAX_AGENT_TEXT = 32000;
+const MAX_USER_TEXT = 8000;
+const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** Frame types the protocol reserves for phase 3; ignored for now. */
+const PHASE3_TYPES = new Set(['attachment', 'choice', 'card', 'voice']);
+
+const SEEN_IDS_MAX = 2000;
+
+/** One DM-shaped chat, token-authenticated; every line is for the agent. */
+const NANODECK_DEFAULTS: ChannelDefaults = {
+  dm: { engageMode: 'pattern', engagePattern: '.', threads: false, unknownSenderPolicy: 'public' },
+  group: { engageMode: 'pattern', engagePattern: '.', threads: false, unknownSenderPolicy: 'public' },
+  mentions: 'never',
+};
+
+export interface NanodeckOptions {
+  url: string;
+  token: string;
+  /** First reconnect delay; doubles per consecutive failure. */
+  initialBackoffMs?: number;
+  maxBackoffMs?: number;
+  /** A connection that lasted at least this long resets the backoff. */
+  stableMs?: number;
+  /** JSON ping cadence; the link is dropped after 2.5 silent intervals. */
+  heartbeatMs?: number;
+}
+
+/** Resolve the connection settings, or null (disabled) when either is unset or the URL is unusable. */
+export function resolveNanodeckConfig(): { url: string; token: string } | null {
+  const url = (process.env[NANODECK_URL_ENV] ?? envValue(NANODECK_URL_ENV))?.trim();
+  const token = (process.env[NANODECK_TOKEN_ENV] ?? envValue(NANODECK_TOKEN_ENV))?.trim();
+  if (!url || !token) return null;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') throw new Error('not a ws:// or wss:// URL');
+  } catch (err) {
+    // Never echo the raw value: a URL may carry credentials.
+    log.warn(`Nanodeck channel disabled: ${NANODECK_URL_ENV} is not a valid ws:// or wss:// URL`, {
+      reason: err instanceof Error ? err.message : String(err),
+    });
+    return null;
+  }
+  return { url, token };
+}
+
+function extractText(message: OutboundMessage): string | null {
+  const content = message.content as Record<string, unknown> | string | undefined;
+  if (typeof content === 'string') return content;
+  if (content && typeof content === 'object' && typeof content.text === 'string') return content.text;
+  return null;
+}
+
+/** Split on paragraph/line/space boundaries where possible so chunks stay under the protocol cap. */
+function chunkText(text: string, max: number): string[] {
+  const chunks: string[] = [];
+  let rest = text;
+  while (rest.length > max) {
+    let cut = Math.max(rest.lastIndexOf('\n\n', max), rest.lastIndexOf('\n', max), rest.lastIndexOf(' ', max));
+    if (cut < max / 2) cut = max;
+    chunks.push(rest.slice(0, cut));
+    rest = rest.slice(cut).replace(/^\s+/, '');
+  }
+  if (rest.length > 0) chunks.push(rest);
+  return chunks;
+}
+
+export function createNanodeckAdapter(opts: NanodeckOptions): ChannelAdapter {
+  const initialBackoffMs = opts.initialBackoffMs ?? 1000;
+  const maxBackoffMs = opts.maxBackoffMs ?? 30_000;
+  const stableMs = opts.stableMs ?? 10_000;
+  const heartbeatMs = opts.heartbeatMs ?? 30_000;
+  // Host only: the URL may embed credentials, the token never leaves the header.
+  const bridgeHost = new URL(opts.url).host;
+
+  let config: ChannelSetup | null = null;
+  let ws: WebSocket | null = null;
+  let stopped = true;
+  let failures = 0;
+  let reconnectTimer: NodeJS.Timeout | null = null;
+  let heartbeatTimer: NodeJS.Timeout | null = null;
+  let lastSeen = 0;
+  /** Serializes inbound handling so messages reach the host in bridge order. */
+  let inboundQueue: Promise<void> = Promise.resolve();
+
+  /** Ids already handed to the host (insertion-ordered, capped). */
+  const seen = new Set<string>();
+  const remember = (id: string) => {
+    seen.add(id);
+    if (seen.size > SEEN_IDS_MAX) seen.delete(seen.values().next().value as string);
+  };
+
+  function sendFrame(frame: Record<string, unknown>): boolean {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      ws.send(JSON.stringify(frame));
+      return true;
+    } catch (err) {
+      log.warn('Nanodeck: send failed', { err: err instanceof Error ? err.message : String(err) });
+      return false;
+    }
+  }
+
+  function scheduleReconnect(): void {
+    if (stopped || reconnectTimer) return;
+    const base = Math.min(maxBackoffMs, initialBackoffMs * 2 ** failures);
+    const delay = Math.round(base * (0.8 + Math.random() * 0.4));
+    failures++;
+    log.info('Nanodeck: reconnecting', { host: bridgeHost, inMs: delay, attempt: failures });
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connect();
+    }, delay);
+  }
+
+  function connect(): void {
+    if (stopped) return;
+    const socket = new WebSocket(opts.url, {
+      headers: { Authorization: `Bearer ${opts.token}` },
+      maxPayload: MAX_FRAME_BYTES,
+      handshakeTimeout: 15_000,
+    });
+    ws = socket;
+    let openedAt = 0;
+
+    socket.on('open', () => {
+      openedAt = Date.now();
+      lastSeen = openedAt;
+      log.info('Nanodeck: connected', { host: bridgeHost });
+      heartbeatTimer = setInterval(() => {
+        if (Date.now() - lastSeen > heartbeatMs * 2.5) {
+          log.warn('Nanodeck: link silent, dropping connection', { host: bridgeHost });
+          socket.terminate();
+          return;
+        }
+        sendFrame({ type: 'ping' });
+      }, heartbeatMs);
+      heartbeatTimer.unref?.();
+    });
+
+    // Native ping/pong frames are answered by ws itself; they still prove liveness.
+    socket.on('ping', () => (lastSeen = Date.now()));
+    socket.on('pong', () => (lastSeen = Date.now()));
+
+    socket.on('message', (data, isBinary) => {
+      lastSeen = Date.now();
+      if (isBinary) return; // protocol: binary frames are ignored
+      inboundQueue = inboundQueue.then(() => handleFrame(data.toString('utf8'))).catch(() => undefined);
+    });
+
+    socket.on('unexpected-response', (_req, res) => {
+      // 401 = bad token, 429 = too many failed attempts. `error` is not emitted for this event
+      // when a listener exists, so close the socket ourselves to reach the reconnect path.
+      log.warn('Nanodeck: bridge refused the connection', { host: bridgeHost, status: res.statusCode });
+      res.resume();
+      socket.terminate();
+    });
+
+    socket.on('error', (err) => {
+      log.warn('Nanodeck: socket error', { host: bridgeHost, err: err.message });
+    });
+
+    socket.on('close', (code) => {
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+      if (ws === socket) ws = null;
+      if (openedAt) {
+        log.info('Nanodeck: disconnected', { host: bridgeHost, code });
+        if (Date.now() - openedAt >= stableMs) failures = 0;
+      }
+      scheduleReconnect();
+    });
+  }
+
+  async function handleFrame(raw: string): Promise<void> {
+    let frame: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not an object');
+      frame = parsed as Record<string, unknown>;
+    } catch {
+      log.debug('Nanodeck: ignoring malformed frame');
+      return;
+    }
+
+    const type = frame.type;
+    switch (type) {
+      case 'ping':
+        sendFrame({ type: 'pong' });
+        return;
+      case 'pong':
+      case 'ack': // bridge confirming one of our agent_messages
+        return;
+      case 'error':
+        log.warn('Nanodeck: bridge reported an error', { code: frame.code, message: frame.message, id: frame.id });
+        return;
+      case 'user_message':
+        await handleUserMessage(frame);
+        return;
+      default:
+        if (typeof type === 'string' && PHASE3_TYPES.has(type)) {
+          log.debug('Nanodeck: ignoring unsupported frame type (text only for now)', { type });
+        } else {
+          log.debug('Nanodeck: ignoring unknown frame type', { type: typeof type === 'string' ? type : typeof type });
+        }
+    }
+  }
+
+  async function handleUserMessage(frame: Record<string, unknown>): Promise<void> {
+    const { id, text } = frame;
+    if (typeof id !== 'string' || !ID_RE.test(id) || typeof text !== 'string' || text.length === 0) {
+      log.debug('Nanodeck: dropping invalid user_message');
+      return;
+    }
+    if (text.length > MAX_USER_TEXT) {
+      log.warn('Nanodeck: dropping oversized user_message', { id, length: text.length });
+      return;
+    }
+    if (seen.has(id)) {
+      // Redelivery of something already handed to the host: just confirm again.
+      sendFrame({ type: 'ack', id });
+      return;
+    }
+    if (!config) return;
+
+    const ts = typeof frame.timestamp === 'string' && !Number.isNaN(Date.parse(frame.timestamp));
+    try {
+      await config.onInbound(PLATFORM_ID, null, {
+        id,
+        kind: 'chat',
+        timestamp: ts ? (frame.timestamp as string) : new Date().toISOString(),
+        content: { text, sender: SENDER_NAME, senderId: SENDER_ID },
+        isGroup: false,
+      });
+    } catch (err) {
+      // Not acked, not remembered: the bridge keeps it queued and resends on reconnect.
+      log.error('Nanodeck: host rejected inbound message; leaving it un-acked', { id, err });
+      return;
+    }
+    remember(id);
+    sendFrame({ type: 'ack', id });
+  }
+
+  function isConnected(): boolean {
+    return ws !== null && ws.readyState === WebSocket.OPEN;
+  }
+
+  return {
+    name: 'nanodeck',
+    channelType: 'nanodeck',
+    supportsThreads: false,
+    defaults: NANODECK_DEFAULTS,
+
+    async setup(setup: ChannelSetup): Promise<void> {
+      config = setup;
+      stopped = false;
+      failures = 0;
+      // Do not block host startup on the bridge being up; connect() retries on its own.
+      connect();
+    },
+
+    async teardown(): Promise<void> {
+      stopped = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+      const socket = ws;
+      ws = null;
+      if (socket) {
+        await new Promise<void>((resolve) => {
+          if (socket.readyState === WebSocket.CLOSED) return resolve();
+          socket.once('close', () => resolve());
+          if (socket.readyState === WebSocket.CONNECTING) socket.terminate();
+          else socket.close(1000, 'shutdown');
+          setTimeout(() => {
+            socket.terminate();
+            resolve();
+          }, 2000).unref?.();
+        });
+      }
+      config = null;
+    },
+
+    isConnected,
+
+    async deliver(platformId, _threadId, message: OutboundMessage): Promise<string | undefined> {
+      if (platformId !== PLATFORM_ID) return undefined;
+      const text = extractText(message);
+      if (text === null || text.trim() === '') {
+        log.debug('Nanodeck: nothing to send (text only for now)', { kind: message.kind });
+        return undefined;
+      }
+      if (message.files?.length) {
+        log.debug('Nanodeck: dropping file attachments (not supported yet)', { count: message.files.length });
+      }
+      if (!isConnected()) {
+        // Throw so the host retries the delivery instead of marking it delivered.
+        throw new Error('Nanodeck bridge not connected');
+      }
+
+      // Stable per delivery: a retried delivery reuses the ids and the bridge de-duplicates.
+      const base = (message.deliveryId ?? randomUUID()).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 54) || randomUUID();
+      const chunks = chunkText(text, MAX_AGENT_TEXT);
+      let firstId: string | undefined;
+      for (const [i, chunk] of chunks.entries()) {
+        const id = `a-${base}${i === 0 ? '' : `-${i}`}`;
+        const ok = sendFrame({ type: 'agent_message', id, timestamp: new Date().toISOString(), text: chunk });
+        if (!ok) throw new Error('Nanodeck bridge connection lost while sending');
+        firstId ??= id;
+      }
+      return firstId;
+    },
+  };
+}
+
+registerChannelAdapter('nanodeck', {
+  factory: () => {
+    const cfg = resolveNanodeckConfig();
+    return cfg ? createNanodeckAdapter(cfg) : null;
+  },
+  defaults: NANODECK_DEFAULTS,
+});
