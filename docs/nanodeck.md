@@ -31,6 +31,45 @@ once) and acked once the host has accepted them; if the host rejects one it is
 left un-acked and the bridge redelivers it. While the bridge is unreachable,
 replies stay queued on the host's normal delivery retry path.
 
+## Parallel chats
+
+The bridge may add `sessionId` (the Nanodeck chat id) to a `user_message`. The
+adapter uses it as the message's thread id, and sends it back as `sessionId` on
+the `agent_message`s of that thread. With a `per-thread` wiring, each chat has
+its own agent session and container, so chats work in parallel. The router
+forces `per-thread` only in group chats; Nanodeck is a DM, so the wiring's
+`session_mode` must say it.
+
+Without a `sessionId`, the message has no thread and lands in one threadless
+session, as before, and the reply carries no `sessionId`. The same applies to
+messages the agent sends to Nanodeck from elsewhere (a scheduled task, a
+Telegram conversation): the bridge picks the chat. The adapter sends no
+`status` frames (optional in the protocol; the bridge derives them).
+
+Do **not** use `session_mode agent-shared` for Nanodeck: it puts every chat in
+one session. Keep the Telegram wiring off `agent-shared` too: such a wiring
+joins the agent group's most recently created session, which would be one of the
+Nanodeck chats.
+
+Chats are separate sessions, not sealed off from each other: they share the
+agent group's memory files, and recent messages from sibling chats are copied in
+as silent context (NanoClaw's cross-session context).
+
+## Concurrency limit
+
+There is **no limit** on parallel sessions: `NANODECK_MAX_PARALLEL_SESSIONS` is
+not implemented (setting it does nothing), and NanoClaw v2 has no global cap on
+running containers that it could reuse or that you could configure instead.
+Each chat in use has its own container, which stays up after replying until the
+idle ceiling stops it (30 minutes by default,
+`NANOCLAW_ABSOLUTE_CEILING_MS`). To bound what each one consumes, set in `.env`
+(applies to every agent container, not only Nanodeck's):
+
+```
+CONTAINER_CPU_LIMIT=2
+CONTAINER_MEMORY_LIMIT=4g
+```
+
 ## Wiring it to the Nano agent group, next to Telegram
 
 These are the steps to run by hand — nothing here is executed by the code.
@@ -45,16 +84,21 @@ Telegram's wiring is not touched.
    ```
    Adapter defaults apply (DM, `pattern` `.` — every message engages the agent,
    senders trusted because the socket is token-authenticated).
-4. Wire it to the same agent group Telegram uses:
+4. Wire it to the same agent group Telegram uses, with one session per chat:
    ```bash
-   ncl wirings create --messaging-group-id <nanodeck-mg-id> --agent-group-id <nano-ag-id> --session-mode agent-shared
+   ncl wirings create --messaging-group-id <nanodeck-mg-id> --agent-group-id <nano-ag-id> --session-mode per-thread --threads true
    ```
-   `agent-shared` makes Telegram and Nanodeck converge on **one** session (same
-   conversation and memory on both). Omit `--session-mode` for the default
-   `shared`: a separate session per chat, same agent group (same memory files).
-   Caveat: an `agent-shared` session keeps at most one chat, which may not be
-   the one it is answering — check where replies land on first use, and switch
-   back to `shared` if they go to the wrong channel.
+   Both values are also the channel's declared defaults, so omitting the flags
+   gives the same wiring.
+
+   **Already wired?** An existing wiring keeps its stored mode. Switch it:
+   ```bash
+   ncl wirings list
+   ncl wirings update <nanodeck-wiring-id> --session-mode per-thread --threads true
+   ```
+   Left on `shared`, all chats use one session, and messages from two chats
+   handled in the same turn get a reply in only one of them.
+
 5. Optional — let the agent address Nanodeck explicitly (e.g. scheduled tasks):
    ```bash
    ncl destinations add --agent-group-id <nano-ag-id> --local-name nanodeck --target-type channel --target-id <nanodeck-mg-id>
