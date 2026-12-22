@@ -5,9 +5,9 @@
  * connects in) and speaks the bridge↔adapter protocol v1 (docs/PROTOCOL.md in
  * the nanodeck repo):
  *
- *   bridge → adapter  user_message {id, timestamp, text}   (at-least-once)
+ *   bridge → adapter  user_message {id, timestamp, text, sessionId?}   (at-least-once)
  *   adapter → bridge  ack {id}                              (message taken in charge)
- *   adapter → bridge  agent_message {id, timestamp, text}
+ *   adapter → bridge  agent_message {id, timestamp, text, sessionId?}
  *   bridge → adapter  ack {id}                              (agent_message stored)
  *   both ways         ping / pong (JSON), plus native WS ping frames
  *   bridge → adapter  error {code, message, id?}            (never closes the socket)
@@ -17,9 +17,13 @@
  *   NANODECK_ADAPTER_URL    e.g. ws://192.168.178.15:8788/ws/adapter
  *   NANODECK_ADAPTER_TOKEN  sent as `Authorization: Bearer <token>`. Never logged.
  *
- * One user, one chat: the whole channel is a single private conversation with
- * platform_id `main`; every inbound message is attributed to `nanodeck:gianluca`.
- * The socket is token-authenticated, so senders are trusted ('public').
+ * One user, one private conversation with platform_id `main`; every inbound
+ * message is attributed to `nanodeck:gianluca`. The socket is
+ * token-authenticated, so senders are trusted ('public').
+ *
+ * Each Nanodeck chat is a thread: an inbound `sessionId` becomes the threadId
+ * (null when absent), and the threadId of an outbound message goes back as
+ * `sessionId`. With a per-thread wiring every chat gets its own agent session.
  *
  * Text only for now. `attachment`, `choice`, `card` and `voice` frames (phase 3)
  * and non-text agent output are ignored with a debug log, never a crash.
@@ -63,10 +67,22 @@ const PHASE3_TYPES = new Set(['attachment', 'choice', 'card', 'voice']);
 
 const SEEN_IDS_MAX = 2000;
 
-/** One DM-shaped chat, token-authenticated; every line is for the agent. */
+/**
+ * DM-shaped, token-authenticated; every line is for the agent.
+ * `sessionMode: 'per-thread'` is required, not cosmetic: the router only forces
+ * per-thread sessions in groups, so a DM wiring must carry the mode itself.
+ */
+const CHAT_DEFAULTS = {
+  engageMode: 'pattern',
+  engagePattern: '.',
+  threads: true,
+  sessionMode: 'per-thread',
+  unknownSenderPolicy: 'public',
+} as const;
+
 const NANODECK_DEFAULTS: ChannelDefaults = {
-  dm: { engageMode: 'pattern', engagePattern: '.', threads: false, unknownSenderPolicy: 'public' },
-  group: { engageMode: 'pattern', engagePattern: '.', threads: false, unknownSenderPolicy: 'public' },
+  dm: CHAT_DEFAULTS,
+  group: CHAT_DEFAULTS,
   mentions: 'never',
 };
 
@@ -265,7 +281,7 @@ export function createNanodeckAdapter(opts: NanodeckOptions): ChannelAdapter {
   }
 
   async function handleUserMessage(frame: Record<string, unknown>): Promise<void> {
-    const { id, text } = frame;
+    const { id, text, sessionId } = frame;
     if (typeof id !== 'string' || !ID_RE.test(id) || typeof text !== 'string' || text.length === 0) {
       log.debug('Nanodeck: dropping invalid user_message');
       return;
@@ -281,9 +297,14 @@ export function createNanodeckAdapter(opts: NanodeckOptions): ChannelAdapter {
     }
     if (!config) return;
 
+    const threadId = typeof sessionId === 'string' && ID_RE.test(sessionId) ? sessionId : null;
+    if (sessionId !== undefined && sessionId !== null && threadId === null) {
+      log.debug('Nanodeck: ignoring invalid sessionId', { id });
+    }
+
     const ts = typeof frame.timestamp === 'string' && !Number.isNaN(Date.parse(frame.timestamp));
     try {
-      await config.onInbound(PLATFORM_ID, null, {
+      await config.onInbound(PLATFORM_ID, threadId, {
         id,
         kind: 'chat',
         timestamp: ts ? (frame.timestamp as string) : new Date().toISOString(),
@@ -306,7 +327,7 @@ export function createNanodeckAdapter(opts: NanodeckOptions): ChannelAdapter {
   return {
     name: 'nanodeck',
     channelType: 'nanodeck',
-    supportsThreads: false,
+    supportsThreads: true,
     defaults: NANODECK_DEFAULTS,
 
     async setup(setup: ChannelSetup): Promise<void> {
@@ -342,7 +363,7 @@ export function createNanodeckAdapter(opts: NanodeckOptions): ChannelAdapter {
 
     isConnected,
 
-    async deliver(platformId, _threadId, message: OutboundMessage): Promise<string | undefined> {
+    async deliver(platformId, threadId, message: OutboundMessage): Promise<string | undefined> {
       if (platformId !== PLATFORM_ID) return undefined;
       const text = extractText(message);
       if (text === null || text.trim() === '') {
@@ -360,10 +381,18 @@ export function createNanodeckAdapter(opts: NanodeckOptions): ChannelAdapter {
       // Stable per delivery: a retried delivery reuses the ids and the bridge de-duplicates.
       const base = (message.deliveryId ?? randomUUID()).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 54) || randomUUID();
       const chunks = chunkText(text, MAX_AGENT_TEXT);
+      // Non-bridge thread ids (e.g. the host's `system:` namespace) are not chat ids.
+      const session = threadId !== null && ID_RE.test(threadId) ? { sessionId: threadId } : {};
       let firstId: string | undefined;
       for (const [i, chunk] of chunks.entries()) {
         const id = `a-${base}${i === 0 ? '' : `-${i}`}`;
-        const ok = sendFrame({ type: 'agent_message', id, timestamp: new Date().toISOString(), text: chunk });
+        const ok = sendFrame({
+          type: 'agent_message',
+          id,
+          timestamp: new Date().toISOString(),
+          text: chunk,
+          ...session,
+        });
         if (!ok) throw new Error('Nanodeck bridge connection lost while sending');
         firstId ??= id;
       }

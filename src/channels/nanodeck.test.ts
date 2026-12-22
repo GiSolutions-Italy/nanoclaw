@@ -5,7 +5,10 @@
  * remove the `seen` check in handleUserMessage and the dedup case goes red
  * (the host would see the redelivered message twice); ack before onInbound
  * resolves and the "host rejects" case goes red; remove scheduleReconnect from
- * the close handler and the reconnect case goes red.
+ * the close handler and the reconnect case goes red; pass null instead of the
+ * sessionId to onInbound, or drop it from the agent_message, and the session
+ * cases go red; remove `sessionMode: 'per-thread'` from the defaults and the
+ * routing case collapses both chats into one session.
  */
 import type { AddressInfo } from 'net';
 
@@ -65,11 +68,13 @@ const until = async (cond: () => boolean, ms = 3000) => {
   }
 };
 
-function setupFor(inbound: Array<{ platformId: string; msg: InboundMessage }>, onInbound?: () => void): ChannelSetup {
+type Inbound = Array<{ platformId: string; threadId: string | null; msg: InboundMessage }>;
+
+function setupFor(inbound: Inbound, onInbound?: () => void): ChannelSetup {
   return {
-    onInbound(platformId, _threadId, msg) {
+    onInbound(platformId, threadId, msg) {
       onInbound?.();
-      inbound.push({ platformId, msg });
+      inbound.push({ platformId, threadId, msg });
     },
     onInboundEvent() {},
     onMetadata() {},
@@ -79,7 +84,7 @@ function setupFor(inbound: Array<{ platformId: string; msg: InboundMessage }>, o
 
 let bridge: FakeBridge;
 let adapter: ReturnType<typeof createNanodeckAdapter>;
-let inbound: Array<{ platformId: string; msg: InboundMessage }>;
+let inbound: Inbound;
 
 beforeEach(async () => {
   bridge = await startBridge();
@@ -201,6 +206,22 @@ describe('nanodeck channel: inbound', () => {
     expect(bridge.frames).toContainEqual({ type: 'ack', id: 'u1' });
   });
 
+  it('uses sessionId as the threadId, one per Nanodeck chat', async () => {
+    bridge.send({ type: 'user_message', id: 's1', text: 'a', sessionId: 'chat-a' });
+    bridge.send({ type: 'user_message', id: 's2', text: 'b', sessionId: 'chat-b' });
+    await until(() => inbound.length === 2);
+    expect(inbound.map((i) => i.threadId)).toEqual(['chat-a', 'chat-b']);
+    expect(inbound.map((i) => i.platformId)).toEqual([PLATFORM_ID, PLATFORM_ID]);
+  });
+
+  it('keeps a null threadId when sessionId is absent or unusable', async () => {
+    bridge.send({ type: 'user_message', id: 'n1', text: 'a' });
+    bridge.send({ type: 'user_message', id: 'n2', text: 'b', sessionId: 'system:tasks:x' });
+    bridge.send({ type: 'user_message', id: 'n3', text: 'c', sessionId: 7 });
+    await until(() => inbound.length === 3);
+    expect(inbound.map((i) => i.threadId)).toEqual([null, null, null]);
+  });
+
   it('dedups redelivered user_messages by id but acks every time', async () => {
     const frame = { type: 'user_message', id: 'dup1', timestamp: '2026-01-31T10:15:00.000Z', text: 'una volta sola' };
     bridge.send(frame);
@@ -275,6 +296,26 @@ describe('nanodeck channel: outbound', () => {
     expect(msg.id).toMatch(/^[A-Za-z0-9_-]{1,64}$/);
     expect(Number.isNaN(Date.parse(msg.timestamp as string))).toBe(false);
     expect(id).toBe('a-sess1out7');
+  });
+
+  it('sends the delivery threadId back as sessionId on every chunk', async () => {
+    await adapter.deliver(PLATFORM_ID, 'chat-a', {
+      kind: 'chat',
+      content: { text: 'a'.repeat(40_000) },
+      deliveryId: 'threaded',
+    });
+    await until(() => bridge.frames.filter((f) => f.type === 'agent_message').length === 2);
+    expect(bridge.frames.filter((f) => f.type === 'agent_message').map((f) => f.sessionId)).toEqual([
+      'chat-a',
+      'chat-a',
+    ]);
+  });
+
+  it('omits sessionId when there is no chat thread', async () => {
+    await adapter.deliver(PLATFORM_ID, null, { kind: 'chat', content: { text: 'a' }, deliveryId: 'n' });
+    await adapter.deliver(PLATFORM_ID, 'system:tasks:x', { kind: 'chat', content: { text: 'b' }, deliveryId: 's' });
+    await until(() => bridge.frames.filter((f) => f.type === 'agent_message').length === 2);
+    for (const frame of bridge.frames) expect(frame).not.toHaveProperty('sessionId');
   });
 
   it('splits text over the 32000-character protocol limit', async () => {
