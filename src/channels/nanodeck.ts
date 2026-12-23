@@ -6,6 +6,8 @@
  * the nanodeck repo):
  *
  *   bridge → adapter  user_message {id, timestamp, text, sessionId?}   (at-least-once)
+ *                     voice notes add {kind: 'voice', duration_ms, mime, audio_path}
+ *   adapter → bridge  transcript {id, text} | transcript_error {id, error}
  *   adapter → bridge  ack {id}                              (message taken in charge)
  *   adapter → bridge  agent_message {id, timestamp, text, sessionId?}
  *   bridge → adapter  ack {id}                              (agent_message stored)
@@ -25,8 +27,10 @@
  * (null when absent), and the threadId of an outbound message goes back as
  * `sessionId`. With a per-thread wiring every chat gets its own agent session.
  *
- * Text only for now. `attachment`, `choice`, `card` and `voice` frames (phase 3)
- * and non-text agent output are ignored with a debug log, never a crash.
+ * Voice notes are acked on arrival, then downloaded, transcribed and passed on as
+ * `[voice: <transcript>]` with the audio as an inbox attachment (see
+ * nanodeck-voice.ts). `attachment`, `choice`, `card` and `voice` frame types
+ * (phase 3) and non-text agent output are ignored with a debug log.
  *
  * Reliability:
  *  - Reconnects with exponential backoff (+ jitter); the counter resets once a
@@ -35,18 +39,32 @@
  *  - The bridge redelivers every un-acked user_message after reconnect, so
  *    inbound is deduplicated by id. A message is acked only after the host has
  *    accepted it; if the host throws, no ack is sent and the bridge retries.
+ *    Voice notes are the exception (acked first, as the protocol asks), so one
+ *    still being processed when the host stops is not redelivered.
  *  - deliver() throws while disconnected, which puts the outbound row on the
  *    host's delivery retry path instead of silently dropping it. agent_message
  *    ids derive from the host's deliveryId, so a retry is idempotent on the bridge.
  */
 import { randomUUID } from 'crypto';
+import path from 'path';
 
 import WebSocket from 'ws';
 
+import { DATA_DIR } from '../config.js';
 import { envValue } from '../env.js';
 import { log } from '../log.js';
 import type { ChannelAdapter, ChannelDefaults, ChannelSetup, OutboundMessage } from './adapter.js';
 import { registerChannelAdapter } from './channel-registry.js';
+import {
+  DEFAULT_RETENTION_DAYS,
+  DEFAULT_TRANSCRIBE_SCRIPT,
+  downloadVoice,
+  sweepVoiceFiles,
+  transcribeVoice,
+  VoiceError,
+  voiceFileName,
+  voiceMime,
+} from './nanodeck-voice.js';
 
 export const NANODECK_URL_ENV = 'NANODECK_ADAPTER_URL';
 export const NANODECK_TOKEN_ENV = 'NANODECK_ADAPTER_TOKEN';
@@ -66,6 +84,7 @@ const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const PHASE3_TYPES = new Set(['attachment', 'choice', 'card', 'voice']);
 
 const SEEN_IDS_MAX = 2000;
+const SWEEP_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
 /**
  * DM-shaped, token-authenticated; every line is for the agent.
@@ -96,6 +115,24 @@ export interface NanodeckOptions {
   stableMs?: number;
   /** JSON ping cadence; the link is dropped after 2.5 silent intervals. */
   heartbeatMs?: number;
+  /** Script run as `node <script> <audio file>` for voice notes. */
+  transcribeScript?: string;
+  downloadTimeoutMs?: number;
+  transcribeTimeoutMs?: number;
+  /** Days to keep voice audio in session inboxes; 0 keeps it forever. */
+  voiceRetentionDays?: number;
+  sessionsDir?: string;
+}
+
+const setting = (key: string): string | undefined => (process.env[key] ?? envValue(key))?.trim() || undefined;
+
+/** Voice settings (env or `.env`). An unusable retention value falls back to the default. */
+export function resolveVoiceConfig(): { transcribeScript: string; voiceRetentionDays: number } {
+  const days = Number(setting('VOICE_RETENTION_DAYS') ?? DEFAULT_RETENTION_DAYS);
+  return {
+    transcribeScript: setting('NANODECK_TRANSCRIBE_SCRIPT') ?? DEFAULT_TRANSCRIBE_SCRIPT,
+    voiceRetentionDays: Number.isFinite(days) && days >= 0 ? days : DEFAULT_RETENTION_DAYS,
+  };
 }
 
 /** Resolve the connection settings, or null (disabled) when either is unset or the URL is unusable. */
@@ -142,6 +179,11 @@ export function createNanodeckAdapter(opts: NanodeckOptions): ChannelAdapter {
   const maxBackoffMs = opts.maxBackoffMs ?? 30_000;
   const stableMs = opts.stableMs ?? 10_000;
   const heartbeatMs = opts.heartbeatMs ?? 30_000;
+  const transcribeScript = opts.transcribeScript ?? DEFAULT_TRANSCRIBE_SCRIPT;
+  const downloadTimeoutMs = opts.downloadTimeoutMs ?? 30_000;
+  const transcribeTimeoutMs = opts.transcribeTimeoutMs ?? 120_000;
+  const retentionDays = opts.voiceRetentionDays ?? DEFAULT_RETENTION_DAYS;
+  const sessionsDir = opts.sessionsDir ?? path.join(DATA_DIR, 'v2-sessions');
   // Host only: the URL may embed credentials, the token never leaves the header.
   const bridgeHost = new URL(opts.url).host;
 
@@ -152,8 +194,19 @@ export function createNanodeckAdapter(opts: NanodeckOptions): ChannelAdapter {
   let reconnectTimer: NodeJS.Timeout | null = null;
   let heartbeatTimer: NodeJS.Timeout | null = null;
   let lastSeen = 0;
-  /** Serializes inbound handling so messages reach the host in bridge order. */
+  /** Serializes frame handling so messages reach the host in bridge order. */
   let inboundQueue: Promise<void> = Promise.resolve();
+  /**
+   * Per chat, the tail of the work waiting behind a voice note. Kept apart from
+   * inboundQueue so a slow transcription never holds up other chats or pings.
+   */
+  const chats = new Map<string, Promise<void>>();
+  /** Ids queued behind a voice note, not yet accepted by the host. */
+  const queued = new Set<string>();
+  /** Transcript frames waiting for the link to come back. */
+  const unsent: Record<string, unknown>[] = [];
+  let abort = new AbortController();
+  let sweepTimer: NodeJS.Timeout | null = null;
 
   /** Ids already handed to the host (insertion-ordered, capped). */
   const seen = new Set<string>();
@@ -171,6 +224,21 @@ export function createNanodeckAdapter(opts: NanodeckOptions): ChannelAdapter {
       log.warn('Nanodeck: send failed', { err: err instanceof Error ? err.message : String(err) });
       return false;
     }
+  }
+
+  function sendOrKeep(frame: Record<string, unknown>): void {
+    if (!sendFrame(frame)) unsent.push(frame);
+  }
+
+  function inChatOrder(threadId: string | null, work: () => Promise<void>): void {
+    const key = threadId ?? '';
+    const next = (chats.get(key) ?? Promise.resolve())
+      .then(work)
+      .catch((err) => log.error('Nanodeck: inbound handling failed', { err }))
+      .finally(() => {
+        if (chats.get(key) === next) chats.delete(key);
+      });
+    chats.set(key, next);
   }
 
   function scheduleReconnect(): void {
@@ -199,6 +267,7 @@ export function createNanodeckAdapter(opts: NanodeckOptions): ChannelAdapter {
       openedAt = Date.now();
       lastSeen = openedAt;
       log.info('Nanodeck: connected', { host: bridgeHost });
+      for (const frame of unsent.splice(0)) sendOrKeep(frame);
       heartbeatTimer = setInterval(() => {
         if (Date.now() - lastSeen > heartbeatMs * 2.5) {
           log.warn('Nanodeck: link silent, dropping connection', { host: bridgeHost });
@@ -281,13 +350,14 @@ export function createNanodeckAdapter(opts: NanodeckOptions): ChannelAdapter {
   }
 
   async function handleUserMessage(frame: Record<string, unknown>): Promise<void> {
-    const { id, text, sessionId } = frame;
-    if (typeof id !== 'string' || !ID_RE.test(id) || typeof text !== 'string' || text.length === 0) {
+    const { id, text, sessionId, kind } = frame;
+    const isVoice = kind === 'voice';
+    if (typeof id !== 'string' || !ID_RE.test(id) || (!isVoice && (typeof text !== 'string' || text.length === 0))) {
       log.debug('Nanodeck: dropping invalid user_message');
       return;
     }
-    if (text.length > MAX_USER_TEXT) {
-      log.warn('Nanodeck: dropping oversized user_message', { id, length: text.length });
+    if (!isVoice && (text as string).length > MAX_USER_TEXT) {
+      log.warn('Nanodeck: dropping oversized user_message', { id, length: (text as string).length });
       return;
     }
     if (seen.has(id)) {
@@ -295,7 +365,7 @@ export function createNanodeckAdapter(opts: NanodeckOptions): ChannelAdapter {
       sendFrame({ type: 'ack', id });
       return;
     }
-    if (!config) return;
+    if (!config || queued.has(id)) return;
 
     const threadId = typeof sessionId === 'string' && ID_RE.test(sessionId) ? sessionId : null;
     if (sessionId !== undefined && sessionId !== null && threadId === null) {
@@ -303,21 +373,108 @@ export function createNanodeckAdapter(opts: NanodeckOptions): ChannelAdapter {
     }
 
     const ts = typeof frame.timestamp === 'string' && !Number.isNaN(Date.parse(frame.timestamp));
-    try {
-      await config.onInbound(PLATFORM_ID, threadId, {
-        id,
-        kind: 'chat',
-        timestamp: ts ? (frame.timestamp as string) : new Date().toISOString(),
-        content: { text, sender: SENDER_NAME, senderId: SENDER_ID },
-        isGroup: false,
-      });
-    } catch (err) {
-      // Not acked, not remembered: the bridge keeps it queued and resends on reconnect.
-      log.error('Nanodeck: host rejected inbound message; leaving it un-acked', { id, err });
+    const timestamp = ts ? (frame.timestamp as string) : new Date().toISOString();
+
+    if (isVoice) {
+      // Acked and remembered up front: redeliveries during transcription must not repeat it.
+      remember(id);
+      sendFrame({ type: 'ack', id });
+      const { signal } = abort;
+      inChatOrder(threadId, () => handleVoice(id, threadId, timestamp, frame, signal));
       return;
     }
-    remember(id);
-    sendFrame({ type: 'ack', id });
+
+    const forward = async () => {
+      try {
+        await forwardToHost(id, threadId, timestamp, { text });
+      } catch (err) {
+        // Not acked, not remembered: the bridge keeps it queued and resends on reconnect.
+        log.error('Nanodeck: host rejected inbound message; leaving it un-acked', { id, err });
+        return;
+      }
+      remember(id);
+      sendFrame({ type: 'ack', id });
+    };
+    if (!chats.has(threadId ?? '')) return forward();
+    queued.add(id);
+    inChatOrder(threadId, () => forward().finally(() => queued.delete(id)));
+  }
+
+  async function forwardToHost(
+    id: string,
+    threadId: string | null,
+    timestamp: string,
+    content: Record<string, unknown>,
+  ): Promise<void> {
+    // Torn down while this waited its turn: throwing leaves a text message un-acked.
+    if (!config) throw new Error('Nanodeck adapter is shut down');
+    await config.onInbound(PLATFORM_ID, threadId, {
+      id,
+      kind: 'chat',
+      timestamp,
+      content: { ...content, sender: SENDER_NAME, senderId: SENDER_ID },
+      isGroup: false,
+    });
+  }
+
+  async function handleVoice(
+    id: string,
+    threadId: string | null,
+    timestamp: string,
+    frame: Record<string, unknown>,
+    signal: AbortSignal,
+  ): Promise<void> {
+    let audio: Buffer | null = null;
+    let fileName = '';
+    const mime = voiceMime(frame.mime);
+    let transcript: string | null = null;
+    try {
+      if (!mime) throw new VoiceError('unsupported audio type');
+      fileName = voiceFileName(id, mime);
+      audio = await downloadVoice({
+        wsUrl: opts.url,
+        token: opts.token,
+        audioPath: frame.audio_path,
+        timeoutMs: downloadTimeoutMs,
+        signal,
+      });
+      transcript = (
+        await transcribeVoice({
+          script: transcribeScript,
+          audio,
+          fileName,
+          timeoutMs: transcribeTimeoutMs,
+          signal,
+        })
+      ).slice(0, MAX_USER_TEXT);
+      sendOrKeep({ type: 'transcript', id, text: transcript });
+    } catch (err) {
+      const error = err instanceof VoiceError ? err.message : 'voice processing failed';
+      log.warn('Nanodeck: voice message not transcribed', { id, error });
+      sendOrKeep({ type: 'transcript_error', id, error });
+    }
+    if (signal.aborted) return;
+
+    // The host writes `data` into the session inbox and shows the agent the saved path.
+    const attachments = audio
+      ? [
+          {
+            type: 'voice',
+            isVoiceNote: true,
+            name: fileName,
+            mimeType: mime,
+            size: audio.length,
+            data: audio.toString('base64'),
+          },
+        ]
+      : undefined;
+    const text =
+      transcript !== null
+        ? `[voice: ${transcript}]`
+        : audio
+          ? '[voice: transcription failed, listen to the attached file]'
+          : '[voice: the audio could not be retrieved]';
+    await forwardToHost(id, threadId, timestamp, { text, ...(attachments && { attachments }) });
   }
 
   function isConnected(): boolean {
@@ -334,12 +491,23 @@ export function createNanodeckAdapter(opts: NanodeckOptions): ChannelAdapter {
       config = setup;
       stopped = false;
       failures = 0;
+      abort = new AbortController();
+      const sweep = () =>
+        void sweepVoiceFiles(sessionsDir, retentionDays).catch((err) =>
+          log.warn('Nanodeck: voice cleanup failed', { err }),
+        );
+      sweep();
+      sweepTimer = setInterval(sweep, SWEEP_INTERVAL_MS);
+      sweepTimer.unref?.();
       // Do not block host startup on the bridge being up; connect() retries on its own.
       connect();
     },
 
     async teardown(): Promise<void> {
       stopped = true;
+      abort.abort();
+      if (sweepTimer) clearInterval(sweepTimer);
+      sweepTimer = null;
       if (reconnectTimer) clearTimeout(reconnectTimer);
       reconnectTimer = null;
       if (heartbeatTimer) clearInterval(heartbeatTimer);
@@ -404,7 +572,7 @@ export function createNanodeckAdapter(opts: NanodeckOptions): ChannelAdapter {
 registerChannelAdapter('nanodeck', {
   factory: () => {
     const cfg = resolveNanodeckConfig();
-    return cfg ? createNanodeckAdapter(cfg) : null;
+    return cfg ? createNanodeckAdapter({ ...cfg, ...resolveVoiceConfig() }) : null;
   },
   defaults: NANODECK_DEFAULTS,
 });
