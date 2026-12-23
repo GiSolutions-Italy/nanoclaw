@@ -11,6 +11,8 @@
  *   adapter → bridge  ack {id}                              (message taken in charge)
  *   adapter → bridge  agent_message {id, timestamp, text, sessionId?}
  *   bridge → adapter  ack {id}                              (agent_message stored)
+ *   adapter → bridge  mirror_message {id, sessionId, role, text, ts}
+ *                     (Telegram mirror, see modules/telegram-mirror/bridge.ts)
  *   both ways         ping / pong (JSON), plus native WS ping frames
  *   bridge → adapter  error {code, message, id?}            (never closes the socket)
  *
@@ -53,6 +55,7 @@ import WebSocket from 'ws';
 import { DATA_DIR } from '../config.js';
 import { envValue } from '../env.js';
 import { log } from '../log.js';
+import { getMirrorInboundHandler, MIRROR_SESSION_ID, type MirrorMessage } from '../modules/telegram-mirror/bridge.js';
 import type { ChannelAdapter, ChannelDefaults, ChannelSetup, OutboundMessage } from './adapter.js';
 import { registerChannelAdapter } from './channel-registry.js';
 import {
@@ -174,7 +177,12 @@ function chunkText(text: string, max: number): string[] {
   return chunks;
 }
 
-export function createNanodeckAdapter(opts: NanodeckOptions): ChannelAdapter {
+export interface NanodeckAdapter extends ChannelAdapter {
+  /** Copy a Telegram chat line to Nanodeck. False when the link is down. */
+  sendMirror(message: MirrorMessage): boolean;
+}
+
+export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
   const initialBackoffMs = opts.initialBackoffMs ?? 1000;
   const maxBackoffMs = opts.maxBackoffMs ?? 30_000;
   const stableMs = opts.stableMs ?? 10_000;
@@ -395,7 +403,8 @@ export function createNanodeckAdapter(opts: NanodeckOptions): ChannelAdapter {
       remember(id);
       sendFrame({ type: 'ack', id });
     };
-    if (!chats.has(threadId ?? '')) return forward();
+    // Mirrored messages wait on Telegram, so they queue apart from the frame loop.
+    if (threadId !== MIRROR_SESSION_ID && !chats.has(threadId ?? '')) return forward();
     queued.add(id);
     inChatOrder(threadId, () => forward().finally(() => queued.delete(id)));
   }
@@ -408,6 +417,13 @@ export function createNanodeckAdapter(opts: NanodeckOptions): ChannelAdapter {
   ): Promise<void> {
     // Torn down while this waited its turn: throwing leaves a text message un-acked.
     if (!config) throw new Error('Nanodeck adapter is shut down');
+    const mirror = threadId === MIRROR_SESSION_ID ? getMirrorInboundHandler() : null;
+    if (mirror) {
+      // Not a Nanodeck conversation: it continues the Telegram one.
+      const { onInboundEvent } = config;
+      await mirror({ id, timestamp, content: content as { text: string; attachments?: unknown[] } }, onInboundEvent);
+      return;
+    }
     await config.onInbound(PLATFORM_ID, threadId, {
       id,
       kind: 'chat',
@@ -530,6 +546,19 @@ export function createNanodeckAdapter(opts: NanodeckOptions): ChannelAdapter {
     },
 
     isConnected,
+
+    sendMirror({ id, role, text, ts }: MirrorMessage): boolean {
+      return chunkText(text, MAX_AGENT_TEXT).every((chunk, i) =>
+        sendFrame({
+          type: 'mirror_message',
+          id: i === 0 ? id : `${id}-${i}`,
+          sessionId: MIRROR_SESSION_ID,
+          role,
+          text: chunk,
+          ts,
+        }),
+      );
+    },
 
     async deliver(platformId, threadId, message: OutboundMessage): Promise<string | undefined> {
       if (platformId !== PLATFORM_ID) return undefined;

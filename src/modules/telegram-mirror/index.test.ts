@@ -1,0 +1,276 @@
+/**
+ * Telegram mirror through the REAL router, delivery loop and Nanodeck adapter,
+ * against a fake bridge (loopback `ws` server) and a fake Telegram adapter.
+ */
+import Database from 'better-sqlite3';
+import fs from 'fs';
+import type { AddressInfo } from 'net';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { WebSocketServer, type WebSocket as ServerSocket } from 'ws';
+
+import type { ChannelAdapter, ChannelSetup, InboundEvent, OutboundMessage } from '../../channels/adapter.js';
+import {
+  createChannelDeliveryAdapter,
+  getChannelAdapterExact,
+  initChannelAdapters,
+  registerChannelAdapter,
+  teardownChannelAdapters,
+} from '../../channels/channel-registry.js';
+import '../../channels/nanodeck.js';
+import {
+  closeDb,
+  createAgentGroup,
+  createMessagingGroup,
+  createMessagingGroupAgent,
+  initTestDb,
+  runMigrations,
+} from '../../db/index.js';
+import { getSessionsByAgentGroup } from '../../db/sessions.js';
+import { deliverSessionMessages, setDeliveryAdapter } from '../../delivery.js';
+import { inboundDbPath, outboundDbPath } from '../../mailbox/sqlite/paths.js';
+import { routeInbound } from '../../router.js';
+import './index.js';
+
+const env = vi.hoisted(() => ({}) as Record<string, string>);
+vi.mock('../../env.js', () => ({ envValue: (key: string) => env[key], readEnvFile: () => ({}) }));
+vi.mock('../../container-runner.js', () => ({
+  wakeContainer: vi.fn().mockResolvedValue(true),
+  isContainerRunning: vi.fn().mockReturnValue(false),
+  getActiveContainerCount: vi.fn().mockReturnValue(0),
+  killContainer: vi.fn(),
+  buildAgentGroupImage: vi.fn(),
+}));
+vi.mock('../../config.js', async () => ({
+  ...(await vi.importActual('../../config.js')),
+  DATA_DIR: '/tmp/nanoclaw-test-telegram-mirror',
+  GROUPS_DIR: '/tmp/nanoclaw-test-telegram-mirror/groups',
+}));
+
+const TEST_DIR = '/tmp/nanoclaw-test-telegram-mirror';
+const CHAT = 'telegram:123';
+const now = () => new Date().toISOString();
+
+const telegramSent: Array<{ platformId: string; text: string }> = [];
+registerChannelAdapter('telegram', {
+  factory: (): ChannelAdapter => ({
+    name: 'telegram',
+    channelType: 'telegram',
+    supportsThreads: false,
+    async setup() {},
+    async teardown() {},
+    isConnected: () => true,
+    async deliver(platformId: string, _threadId: string | null, message: OutboundMessage) {
+      telegramSent.push({ platformId, text: (message.content as { text: string }).text });
+      return 'tg-1';
+    },
+  }),
+});
+
+let wss: WebSocketServer;
+let socket: ServerSocket | null;
+let frames: Array<Record<string, unknown>>;
+let routed: Promise<void>[];
+
+const mirrored = () => frames.filter((f) => f.type === 'mirror_message');
+
+const until = async (cond: () => boolean, ms = 3000) => {
+  const end = Date.now() + ms;
+  while (!cond()) {
+    if (Date.now() > end) throw new Error('timed out waiting for condition');
+    await new Promise((r) => setTimeout(r, 10));
+  }
+};
+/** Mirroring is fire-and-forget: give a frame that should not exist time to show up. */
+const settle = () => new Promise((r) => setTimeout(r, 100));
+
+beforeEach(async () => {
+  fs.rmSync(TEST_DIR, { recursive: true, force: true });
+  fs.mkdirSync(TEST_DIR, { recursive: true });
+  telegramSent.length = 0;
+  frames = [];
+  routed = [];
+  socket = null;
+  wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((r) => wss.once('listening', () => r()));
+  wss.on('connection', (sock) => {
+    socket = sock;
+    sock.on('message', (d) => frames.push(JSON.parse(d.toString())));
+  });
+  env.NANODECK_ADAPTER_URL = `ws://127.0.0.1:${(wss.address() as AddressInfo).port}/ws/adapter`;
+  env.NANODECK_ADAPTER_TOKEN = 't';
+
+  await runMigrations(await initTestDb());
+  await createAgentGroup({ id: 'ag-1', name: 'Nano', folder: 'nano', agent_provider: null, created_at: now() });
+  // A DM of the mirrored kind, plus a group that must stay private.
+  for (const [id, platformId, isGroup] of [
+    ['mg-dm', CHAT, 0],
+    ['mg-group', 'telegram:-100', 1],
+  ] as const) {
+    await createMessagingGroup({
+      id,
+      channel_type: 'telegram',
+      platform_id: platformId,
+      instance: 'telegram',
+      name: id,
+      is_group: isGroup,
+      unknown_sender_policy: 'public',
+      created_at: now(),
+    });
+    await createMessagingGroupAgent({
+      id: `mga-${id}`,
+      messaging_group_id: id,
+      agent_group_id: 'ag-1',
+      engage_mode: 'pattern',
+      engage_pattern: '^(?!zitto)',
+      sender_scope: 'all',
+      ignored_message_policy: 'drop',
+      session_mode: 'shared',
+      priority: 0,
+      created_at: now(),
+    });
+  }
+
+  await initChannelAdapters((): ChannelSetup => ({
+    onInbound: () => {},
+    onInboundEvent: (event: InboundEvent) => {
+      routed.push(routeInbound(event));
+    },
+    onMetadata: () => {},
+    onAction: () => {},
+  }));
+  setDeliveryAdapter(createChannelDeliveryAdapter());
+  await until(() => socket !== null && getChannelAdapterExact('nanodeck')!.isConnected());
+});
+
+afterEach(async () => {
+  await teardownChannelAdapters();
+  await new Promise<void>((r) => wss.close(() => r()));
+  await closeDb();
+  fs.rmSync(TEST_DIR, { recursive: true, force: true });
+});
+
+async function fromTelegram(id: string, text: string, platformId = CHAT): Promise<void> {
+  await routeInbound({
+    channelType: 'telegram',
+    platformId,
+    threadId: null,
+    message: {
+      id,
+      kind: 'chat-sdk',
+      content: JSON.stringify({ text, senderId: CHAT }),
+      timestamp: '2026-12-23T10:00:00.000Z',
+      isMention: true,
+    },
+  });
+}
+
+async function session() {
+  const sessions = await getSessionsByAgentGroup('ag-1');
+  expect(sessions).toHaveLength(1);
+  return sessions[0];
+}
+
+async function inboundRows() {
+  const s = await session();
+  const db = new Database(inboundDbPath('ag-1', s.id), { readonly: true });
+  const rows = db.prepare('SELECT * FROM messages_in ORDER BY seq').all() as Array<Record<string, string>>;
+  db.close();
+  return rows;
+}
+
+async function agentReplies(id: string, content: object, platformId = CHAT): Promise<void> {
+  const s = await session();
+  const db = new Database(outboundDbPath('ag-1', s.id));
+  db.prepare(
+    `INSERT INTO messages_out (id, timestamp, kind, platform_id, channel_type, content)
+     VALUES (?, datetime('now'), 'chat', ?, 'telegram', ?)`,
+  ).run(id, platformId, JSON.stringify(content));
+  db.close();
+  await deliverSessionMessages(s);
+}
+
+describe('telegram mirror: Telegram → Nanodeck', () => {
+  it('mirrors an inbound message as role user without changing its routing', async () => {
+    await fromTelegram('123:1', 'ciao');
+    await until(() => mirrored().length === 1);
+    expect(mirrored()[0]).toEqual({
+      type: 'mirror_message',
+      id: expect.stringMatching(/^[A-Za-z0-9_-]{1,64}$/),
+      sessionId: 'telegram-mirror',
+      role: 'user',
+      text: 'ciao',
+      ts: Date.parse('2026-12-23T10:00:00.000Z'),
+    });
+    expect(await inboundRows()).toHaveLength(1);
+  });
+
+  it('skips dropped messages and chats other than the private DM', async () => {
+    await fromTelegram('123:2', 'zitto');
+    await fromTelegram('-100:1', 'in gruppo', 'telegram:-100');
+    await settle();
+    expect(mirrored()).toEqual([]);
+  });
+
+  it('mirrors a repeated message id once', async () => {
+    await fromTelegram('123:7', 'una volta');
+    await until(() => mirrored().length === 1);
+    await fromTelegram('123:7', 'una volta').catch(() => undefined);
+    await settle();
+    expect(mirrored()).toHaveLength(1);
+  });
+
+  it('does not mirror back a message carrying the nd- prefix', async () => {
+    await fromTelegram('nd-abc', 'da nanodeck');
+    await settle();
+    expect(mirrored()).toEqual([]);
+    expect(await inboundRows()).toHaveLength(1);
+  });
+
+  it('mirrors a delivered agent reply as role agent, but not reactions', async () => {
+    await fromTelegram('nd-seed', 'seed');
+    await agentReplies('out-1', { text: 'risposta' });
+    await agentReplies('out-2', { operation: 'reaction', messageId: '1', emoji: 'ok' });
+    await until(() => mirrored().length === 1);
+    await settle();
+    expect(mirrored()).toHaveLength(1);
+    expect(mirrored()[0]).toMatchObject({ role: 'agent', text: 'risposta', sessionId: 'telegram-mirror' });
+  });
+
+  it('does not mirror a reply sent to another chat', async () => {
+    await fromTelegram('nd-seed', 'seed');
+    await agentReplies('out-1', { text: 'al gruppo' }, 'telegram:-100');
+    await settle();
+    expect(telegramSent).toHaveLength(1);
+    expect(mirrored()).toEqual([]);
+  });
+});
+
+describe('telegram mirror: Nanodeck → Telegram', () => {
+  const type = (id: string) =>
+    socket!.send(
+      JSON.stringify({ type: 'user_message', id, timestamp: now(), text: 'dal web', sessionId: 'telegram-mirror' }),
+    );
+
+  it('copies to the chat, routes as Telegram inbound, acks once and does not loop', async () => {
+    type('m1');
+    await until(() => frames.some((f) => f.type === 'ack'));
+    await Promise.all(routed);
+
+    expect(telegramSent).toEqual([{ platformId: CHAT, text: '[Nanodeck] dal web' }]);
+    const [row] = await inboundRows();
+    expect(row).toMatchObject({ id: 'nd-m1:ag-1', channel_type: 'telegram', platform_id: CHAT, thread_id: null });
+    expect(JSON.parse(row.content)).toMatchObject({ text: 'dal web', senderId: CHAT });
+
+    // Redelivery by the bridge: acked again, nothing repeated.
+    type('m1');
+    await until(() => frames.filter((f) => f.type === 'ack').length === 2);
+    await settle();
+    expect(telegramSent).toHaveLength(1);
+    expect(mirrored()).toEqual([]);
+
+    // The agent answers on Telegram and that answer comes back to Nanodeck.
+    await agentReplies('out-1', { text: 'eccomi' });
+    await until(() => mirrored().length === 1);
+    expect(mirrored()[0]).toMatchObject({ role: 'agent', text: 'eccomi' });
+  });
+});
