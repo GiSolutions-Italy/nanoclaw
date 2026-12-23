@@ -6,9 +6,9 @@ exposes a WebSocket endpoint that NanoClaw **dials out to**; the adapter lives i
 (`docs/PROTOCOL.md` in the nanodeck repo).
 
 It is a single-user channel: one private chat (`platform_id` = `main`), every
-inbound message attributed to `nanodeck:gianluca`. Text only for now —
-`attachment`, `choice`, `card` and `voice` frames, and non-text agent output, are
-ignored (debug log only).
+inbound message attributed to `nanodeck:gianluca`. Text and inbound voice notes
+are supported; `attachment`, `choice`, `card` and `voice` frame types, and
+non-text agent output, are ignored (debug log only).
 
 ## Configuration
 
@@ -30,6 +30,45 @@ Inbound `user_message`s are deduplicated by `id` (the bridge delivers at least
 once) and acked once the host has accepted them; if the host rejects one it is
 left un-acked and the bridge redelivers it. While the bridge is unreachable,
 replies stay queued on the host's normal delivery retry path.
+
+## Voice notes
+
+A `user_message` with `kind: "voice"` (no `kind` means text) is handled as follows:
+
+1. The adapter acks it at once and ignores redeliveries of the same `id`.
+2. It downloads `audio_path` (`/voice/<id>`) from the same host and port as the
+   WebSocket, with the same Bearer token (10 MB max, 30 s timeout).
+3. It runs `node <script> <audio file>` **on the host** (120 s timeout). The
+   script must print the transcript, and nothing else, on stdout.
+4. It sends `transcript {id, text}` or `transcript_error {id, error}`.
+5. The agent gets `[voice: <transcript>]` plus the audio saved in its inbox
+   (`nanodeck-voice-<id>.webm|ogg|m4a`). If transcription fails it gets the file
+   reference; if the download fails it gets a note saying so.
+
+Later messages of the same chat wait for the voice note, so order is kept; other
+chats are not held up. A voice note is acked before processing, so one still in
+progress when the host stops is lost: send it again.
+
+```
+NANODECK_TRANSCRIBE_SCRIPT=/path/on/the/host/transcribe.mjs
+VOICE_RETENTION_DAYS=5
+```
+
+**Set `NANODECK_TRANSCRIBE_SCRIPT`.** The default,
+`/workspace/agent/tools/transcribe.mjs`, is a path inside an agent container and
+normally does not exist on the host; until the variable points to a real file,
+every voice note ends in `transcript_error` (the agent still receives the audio).
+The script runs with the host's environment (minus the adapter token), outside
+the container and its credential gateway, so it needs its own way to reach its
+transcription engine. Variables that are only in `.env` are not in that
+environment.
+
+Do not point it into `groups/<folder>/`: agents can write there, so the host
+would run code an agent can change. Copy the script somewhere only you can edit.
+
+`VOICE_RETENTION_DAYS` (default 5, `0` = never) expires the `nanodeck-voice-*`
+files in session inboxes, at startup and every 6 hours. The transcript stays in
+the session history. The bridge expires its own copies.
 
 ## Parallel chats
 
@@ -110,3 +149,4 @@ Verify with `ncl wirings list` and by sending a message from the web UI.
 
 `pnpm exec vitest run src/channels/nanodeck.test.ts` — runs the adapter against a
 fake `ws` bridge: Bearer header, ack, dedup, reconnection, disabled-when-unset.
+`src/channels/nanodeck-voice.test.ts` covers voice notes and audio expiry.
