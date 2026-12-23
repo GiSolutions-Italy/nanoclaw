@@ -260,6 +260,15 @@ export async function createMessagingGroupAgent(mga: MessagingGroupAgent): Promi
     await getDb().run('UPDATE messaging_group_agents SET threads = ? WHERE id = ?', mga.threads, mga.id);
   }
 
+  // Same treatment as `threads`: omitted keeps the column DEFAULT (1).
+  if (mga.cross_session_echo !== undefined) {
+    await getDb().run(
+      'UPDATE messaging_group_agents SET cross_session_echo = ? WHERE id = ?',
+      mga.cross_session_echo,
+      mga.id,
+    );
+  }
+
   await ensureAgentDestinationForWiring(mga);
 }
 
@@ -358,6 +367,7 @@ export async function updateMessagingGroupAgent(
       | 'session_mode'
       | 'priority'
       | 'threads'
+      | 'cross_session_echo'
     >
   >,
 ): Promise<void> {

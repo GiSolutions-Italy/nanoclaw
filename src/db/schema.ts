@@ -58,6 +58,8 @@ CREATE TABLE messaging_group_agents (
   threads                INTEGER, -- NULL = inherit the channel adapter's declared
                                   -- thread default; 1/0 = per-wiring override
                                   -- (migration 019)
+  cross_session_echo     INTEGER NOT NULL DEFAULT 1, -- 0 = no echo/backfill between
+                                  -- this conversation's sessions (migration 027)
   created_at             TEXT NOT NULL,
   UNIQUE(messaging_group_id, agent_group_id)
 );

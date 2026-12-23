@@ -246,3 +246,28 @@ describe('wirings-update — same validation as create', () => {
     await expect(update({ id: 'mga-legacy', engage_pattern: '' })).rejects.toThrow(/--engage-pattern/);
   });
 });
+
+describe('wirings — cross_session_echo', () => {
+  it('defaults to 1, is settable on create, and updatable both ways', async () => {
+    await mg('mg-echo', 'echo-chat', 0);
+    await mg('mg-echo-off', 'echo-chat-off', 0);
+    const on = await create({ messaging_group_id: 'mg-echo', agent_group_id: 'ag-1' });
+    const off = await create({ messaging_group_id: 'mg-echo-off', agent_group_id: 'ag-1', cross_session_echo: '0' });
+    const onId = on.id as string;
+    const offId = off.id as string;
+    expect((await getMessagingGroupAgent(onId))?.cross_session_echo).toBe(1);
+    expect((await getMessagingGroupAgent(offId))?.cross_session_echo).toBe(0);
+
+    await update({ id: onId, cross_session_echo: '0' });
+    expect((await getMessagingGroupAgent(onId))?.cross_session_echo).toBe(0);
+    await update({ id: onId, cross_session_echo: true });
+    expect((await getMessagingGroupAgent(onId))?.cross_session_echo).toBe(1);
+  });
+
+  it('rejects a non-boolean value', async () => {
+    await mg('mg-echo', 'echo-chat', 0);
+    await expect(
+      create({ messaging_group_id: 'mg-echo', agent_group_id: 'ag-1', cross_session_echo: 'maybe' }),
+    ).rejects.toThrow('--cross-session-echo must be true or false');
+  });
+});

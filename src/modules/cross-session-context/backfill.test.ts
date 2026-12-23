@@ -34,6 +34,7 @@ let recentSessions: Array<{
   last_active: string | null;
 }> = [];
 let topLevelSession: (typeof recentSessions)[number] | undefined;
+let wiring: { cross_session_echo: number } | undefined;
 
 vi.mock('../../session-manager.js', () => ({
   withExistingMailboxSession: async (g: string, sessionId: string, fn: (mailbox: unknown) => unknown) =>
@@ -61,6 +62,9 @@ async function openMailbox(_g: string, sessionId: string, fn: (mailbox: unknown)
     },
   });
 }
+vi.mock('../../db/messaging-groups.js', () => ({
+  getMessagingGroupAgentByPair: async () => wiring,
+}));
 vi.mock('../../db/sessions.js', () => ({
   getRecentConversationSessions: async () => recentSessions,
   findSessionForAgent: async () => topLevelSession,
@@ -113,6 +117,7 @@ beforeEach(() => {
   opened.length = 0;
   inboundSql.length = 0;
   outboundSql.length = 0;
+  wiring = undefined;
   targetHistory = [];
   missingMailboxes = new Set();
   brokenMailboxes = new Set();
@@ -316,5 +321,23 @@ describe('backfillSession — existing session', () => {
     const ids = written.map((w) => w.id as string);
     expect(new Set(ids).size).toBe(ids.length);
     expect(ids[0]).toMatch(/^sess-cold:backfill:.+:0$/);
+  });
+});
+
+describe('backfillSession — cross_session_echo = 0', () => {
+  it.each([
+    ['a new session', NEW_SESSION, true],
+    ['an idle session', COLD_SESSION, false],
+  ])('adds nothing to %s and reads no sibling', async (_name, session, created) => {
+    wiring = { cross_session_echo: 0 };
+    await backfillSession(AG, session, DM_MG, { created, now: NOW });
+    expect(written).toEqual([]);
+    expect(opened).toEqual([]);
+  });
+
+  it('still seeds when the wiring has it on', async () => {
+    wiring = { cross_session_echo: 1 };
+    await backfillSession(AG, NEW_SESSION, DM_MG, { created: true, now: NOW });
+    expect(written.length).toBeGreaterThan(0);
   });
 });

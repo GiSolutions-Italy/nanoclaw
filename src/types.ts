@@ -159,6 +159,11 @@ export interface MessagingGroupAgent {
    * updating.
    */
   threads?: number | null;
+  /**
+   * Cross-session context for this wiring (migration 027): 0 turns off echoes
+   * and backfill between the conversation's sessions. Omitted = 1 (on).
+   */
+  cross_session_echo?: number;
   created_at: string;
 }
 

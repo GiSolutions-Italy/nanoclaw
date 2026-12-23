@@ -814,3 +814,70 @@ describe('label + truncation helpers', () => {
     expect(truncateEchoText('short')).toBe('short');
   });
 });
+
+describe('cross_session_echo = 0', () => {
+  async function wire(id: string, mgId: string, echo?: number): Promise<void> {
+    await createMessagingGroupAgent({
+      id,
+      messaging_group_id: mgId,
+      agent_group_id: AG,
+      engage_mode: 'pattern',
+      engage_pattern: '.',
+      sender_scope: 'all',
+      ignored_message_policy: 'drop',
+      session_mode: 'per-thread',
+      priority: 0,
+      ...(echo === undefined ? {} : { cross_session_echo: echo }),
+      created_at: NOW,
+    });
+  }
+
+  const inbound = (source: Session, m: MessagingGroup) =>
+    fanInboundMessage({
+      session: source,
+      mg: m,
+      messageId: `in-${source.id}`,
+      kind: 'chat',
+      channelType: m.channel_type,
+      content: chatContent('hello'),
+      timestamp: NOW,
+    });
+
+  const outbound = (source: Session, to: MessagingGroup) =>
+    fanOutboundMessage(
+      {
+        id: `out-${source.id}`,
+        kind: 'chat',
+        platform_id: to.platform_id,
+        channel_type: to.channel_type,
+        content: JSON.stringify({ text: 'reply' }),
+      },
+      source,
+      { id: AG, name: 'Pixel', folder: 'pixel', agent_provider: null, created_at: NOW },
+    );
+
+  it('fans neither inbound nor outbound between the conversation threads', async () => {
+    await wire('w-dm', 'mg-dm', 0);
+    expect(await inbound(SRC_DM, DM_MG)).toBe(0);
+    expect(await inbound(DM_SIBLING, DM_MG)).toBe(0);
+    expect(await outbound(SRC_DM, DM_MG)).toBe(0);
+    expect(readEchoRows(DM_SIBLING.id)).toEqual([]);
+    expect(readEchoRows(SRC_DM.id)).toEqual([]);
+  });
+
+  it('receives nothing from a task or another conversation delivering into it', async () => {
+    await wire('w-dm', 'mg-dm', 0);
+    expect(await outbound(TASK_SESS, DM_MG)).toBe(0);
+    expect(await outbound(SRC_ROOM, DM_MG)).toBe(0);
+    expect(readEchoRows(SRC_DM.id)).toEqual([]);
+    expect(readEchoRows(DM_SIBLING.id)).toEqual([]);
+  });
+
+  it('leaves other conversations of the same agent group on by default', async () => {
+    await wire('w-dm', 'mg-dm', 0);
+    await wire('w-room', 'mg-room');
+    await addSession(session('s-room-t2', AG, 'mg-room', 'thread-2'));
+    expect(await inbound(SRC_ROOM, ROOM_MG)).toBe(1);
+    expect(readEchoRows('s-room-t2')).toHaveLength(1);
+  });
+});

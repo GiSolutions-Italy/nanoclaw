@@ -37,12 +37,13 @@ async function requireMessagingGroup(id: unknown): Promise<MessagingGroup> {
   return mg;
 }
 
-/** --threads accepts true/false (or 1/0); stored as INTEGER 1/0. Omitted =
- *  column NULL = inherit the channel declaration. */
-function normalizeThreads(v: unknown): number {
+/** Boolean wiring flags accept true/false (or 1/0); stored as INTEGER 1/0.
+ *  Omitted = column default (threads: NULL = inherit the channel declaration;
+ *  cross_session_echo: 1). */
+function normalizeFlag(v: unknown, flag: string): number {
   if (v === true || v === 'true' || v === '1' || v === 1) return 1;
   if (v === false || v === 'false' || v === '0' || v === 0) return 0;
-  throw new Error(`--threads must be true or false, got "${v}"`);
+  throw new Error(`${flag} must be true or false, got "${v}"`);
 }
 
 registerResource({
@@ -118,6 +119,14 @@ registerResource({
       updatable: true,
     },
     {
+      name: 'cross_session_echo',
+      type: 'boolean',
+      description:
+        "Cross-session context for this wiring: the conversation's sessions copy each other's messages and seed new or idle sessions. Set 0 to keep threads independent. On by default.",
+      default: 1,
+      updatable: true,
+    },
+    {
       name: 'priority',
       type: 'number',
       description: 'Fanout order when multiple agents are wired to the same messaging group — higher priority first.',
@@ -136,7 +145,10 @@ registerResource({
   operations: { list: 'open', get: 'open', update: 'approval', delete: 'approval' },
   preUpdate: async (updates, current) => {
     const mg = await requireMessagingGroup(current.messaging_group_id);
-    if (updates.threads !== undefined) updates.threads = normalizeThreads(updates.threads);
+    if (updates.threads !== undefined) updates.threads = normalizeFlag(updates.threads, '--threads');
+    if (updates.cross_session_echo !== undefined) {
+      updates.cross_session_echo = normalizeFlag(updates.cross_session_echo, '--cross-session-echo');
+    }
 
     const merged: EngageValues = { ...current, ...updates };
     // Legacy rows can be engage_mode='pattern' with a NULL pattern (the
@@ -167,7 +179,7 @@ registerResource({
     create: {
       access: 'approval',
       description:
-        'Wire a messaging group to an agent group. Identify the messaging group by --messaging-group-id OR --channel-type + --platform-id (+ --instance); identify the agent by --agent-group-id OR --agent-group <folder>. Idempotent on (messaging group, agent group). Engagement flags: --engage-mode, --engage-pattern, --session-mode, --sender-scope, --ignored-message-policy, --threads, --priority. Omitted engage flags default from the channel adapter declaration.',
+        'Wire a messaging group to an agent group. Identify the messaging group by --messaging-group-id OR --channel-type + --platform-id (+ --instance); identify the agent by --agent-group-id OR --agent-group <folder>. Idempotent on (messaging group, agent group). Engagement flags: --engage-mode, --engage-pattern, --session-mode, --sender-scope, --ignored-message-policy, --threads, --cross-session-echo, --priority. Omitted engage flags default from the channel adapter declaration.',
       handler: async (args) => {
         // Resolve the messaging group.
         let mgId = args.messaging_group_id as string | undefined;
@@ -219,11 +231,14 @@ registerResource({
         }
         if (args.engage_pattern !== undefined) values.engage_pattern = args.engage_pattern;
         if (args.threads !== undefined) values.threads = args.threads;
+        if (args.cross_session_echo !== undefined) {
+          values.cross_session_echo = normalizeFlag(args.cross_session_echo, '--cross-session-echo');
+        }
         if (args.priority !== undefined) values.priority = Number(args.priority);
 
         // Pass-2 parity: context-aware defaults + cross-column validation.
         const mg = await requireMessagingGroup(values.messaging_group_id);
-        if (values.threads !== undefined) values.threads = normalizeThreads(values.threads);
+        if (values.threads !== undefined) values.threads = normalizeFlag(values.threads, '--threads');
 
         const channelKey = mg.instance ?? mg.channel_type;
         // Undeclared (stale) channels: leave engage_mode unset so the static

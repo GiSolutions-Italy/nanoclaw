@@ -52,8 +52,16 @@ joins the agent group's most recently created session, which would be one of the
 Nanodeck chats.
 
 Chats are separate sessions, not sealed off from each other: they share the
-agent group's memory files, and recent messages from sibling chats are copied in
-as silent context (NanoClaw's cross-session context).
+agent group's memory files, and by default recent messages from sibling chats
+are copied in as silent context (NanoClaw's cross-session context). To keep the
+chats independent, turn that off on the Nanodeck wiring:
+
+```bash
+ncl wirings update <nanodeck-wiring-id> --cross-session-echo 0
+```
+
+Messages already copied into a session stay there. The agent can still read
+another session on demand with `ncl sessions history`.
 
 ## Concurrency limit
 

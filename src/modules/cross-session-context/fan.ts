@@ -36,6 +36,7 @@
  */
 import {
   getMessagingGroup,
+  getMessagingGroupAgentByPair,
   getMessagingGroupByPlatform,
   getMessagingGroupForOwnDestination,
 } from '../../db/messaging-groups.js';
@@ -187,6 +188,16 @@ export async function loadHotCandidates(
   return topLevel ? [...recent, topLevel] : recent;
 }
 
+/**
+ * The per-wiring switch (`cross_session_echo`). Audience is one conversation of
+ * one agent group, so that single wiring governs both sending and receiving.
+ * No wiring row (e.g. a delivery into an unwired chat) keeps the default: on.
+ */
+export async function isEchoEnabled(agentGroupId: string, messagingGroupId: string): Promise<boolean> {
+  const wiring = await getMessagingGroupAgentByPair(messagingGroupId, agentGroupId);
+  return wiring?.cross_session_echo !== 0;
+}
+
 interface ParsedEchoContent {
   text: string;
   sender: string | null;
@@ -258,6 +269,7 @@ async function writeEcho(input: EchoFanInput, targetSessionId: string, content: 
 
 async function fanEcho(input: EchoFanInput): Promise<number> {
   if (input.sourceMessagingGroupId === null) return 0;
+  if (!(await isEchoEnabled(input.agentGroupId, input.sourceMessagingGroupId))) return 0;
   const candidates = await loadHotCandidates(input.agentGroupId, input.sourceMessagingGroupId);
   const targets = selectEchoTargets(candidates, input.sourceSessionId, input.sourceMessagingGroupId);
   if (targets.length === 0) return 0;

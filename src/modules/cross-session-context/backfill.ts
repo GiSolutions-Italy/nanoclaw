@@ -32,7 +32,7 @@ import {
   ECHO_MAX_AGE_MS,
   ECHO_TIMELINE_SURFACE,
 } from './config.js';
-import { loadHotCandidates, selectEchoTargets, selectHotSessions, truncateEchoText } from './fan.js';
+import { isEchoEnabled, loadHotCandidates, selectEchoTargets, selectHotSessions, truncateEchoText } from './fan.js';
 import { mapConcurrent } from './parallel.js';
 
 export const BACKFILL_LIMIT = 12;
@@ -130,7 +130,8 @@ export interface BackfillOptions {
  * Seed a waking session with recent top-level context from the hot set of
  * the SAME conversation, when it is new or has been idle long enough to miss
  * live echoes. Call BEFORE the triggering message is written. Non-throwing;
- * no-ops for task sessions, hot sessions, and sessions with no hot siblings.
+ * no-ops for task sessions, hot sessions, sessions with no hot siblings, and
+ * wirings with cross_session_echo = 0.
  */
 export async function backfillSession(
   agentGroup: AgentGroup,
@@ -140,6 +141,7 @@ export async function backfillSession(
 ): Promise<void> {
   try {
     if (session.thread_id !== null && isTaskThread(session.thread_id)) return;
+    if (!(await isEchoEnabled(agentGroup.id, mg.id))) return;
     const now = options.now ?? Date.now();
 
     const candidates = await loadHotCandidates(agentGroup.id, mg.id, now);
