@@ -1,4 +1,18 @@
-# Nanodeck channel
+# Nanodeck: local changes of this fork
+
+This fork (`GiSolutions-Italy/nanoclaw`) adds the following to upstream NanoClaw
+(base: upstream commit `eab51591`, version 2026.11.0):
+
+| Change | Files |
+|--------|-------|
+| Nanodeck web channel adapter | `src/channels/nanodeck.ts`, one import in `src/channels/index.ts` |
+| One agent session per Nanodeck chat | `src/channels/nanodeck.ts` |
+| Inbound voice notes | `src/channels/nanodeck-voice.ts` |
+| Telegram mirror module | `src/modules/telegram-mirror/`, one import in `src/modules/index.ts` |
+| Dependencies | `ws`, `@types/ws` (`package.json`, `pnpm-lock.yaml`) |
+| Tests | `src/channels/nanodeck*.test.ts`, `src/modules/telegram-mirror/index.test.ts` |
+
+## Nanodeck channel
 
 Nanodeck is a private web chat UI (repo `GiSolutions-Italy/nanodeck`). Its bridge
 exposes a WebSocket endpoint that NanoClaw **dials out to**; the adapter lives in
@@ -145,8 +159,93 @@ Telegram's wiring is not touched.
 
 Verify with `ncl wirings list` and by sending a message from the web UI.
 
+## Telegram mirror
+
+`src/modules/telegram-mirror/` mirrors one private Telegram chat to Nanodeck and
+back. It has no settings of its own.
+
+**Which chat.** A wired Telegram DM (not a group), preferring the owner's, then
+the default bot instance, then the oldest. Nothing else reaches Nanodeck.
+
+**Telegram → Nanodeck.** Inbound messages that the router does not drop, and the
+agent's delivered replies, are sent as `mirror_message` frames (`role` `user` or
+`agent`). The module only observes: routing and delivery are unchanged.
+
+**Nanodeck → Telegram.** A `user_message` with `sessionId: "telegram-mirror"` is
+posted to the Telegram chat as `[Nanodeck] <text>` and then routed as a Telegram
+inbound message from that user. The agent answers in Telegram, in the Telegram
+session, and the reply is mirrored back. If there is no wired Telegram DM, or the
+echo fails, the message is left un-acked and the bridge redelivers it.
+
+**Limits.**
+
+- Best effort: mirror frames produced while the bridge is down are lost.
+- Only text is mirrored. Files, edits and reactions are not.
+- A voice note sent from Nanodeck into this chat reaches Telegram as the
+  `[voice: …]` text; the audio goes to the agent, not to the Telegram chat.
+- With Nanodeck disabled the module does nothing.
+
+## Protocol frames
+
+JSON text frames over the WebSocket (bridge↔adapter protocol v1). `mirror_message`
+is defined in `src/modules/telegram-mirror/bridge.ts`.
+
+| Direction | Frame | Meaning |
+|-----------|-------|---------|
+| bridge → adapter | `user_message {id, timestamp, text, sessionId?}` | User text, delivered at least once (max 8000 characters) |
+| bridge → adapter | `user_message {id, timestamp, kind: "voice", duration_ms, mime, audio_path, sessionId?}` | Voice note |
+| adapter → bridge | `ack {id}` | Message taken in charge |
+| adapter → bridge | `transcript {id, text}` | Voice note transcribed |
+| adapter → bridge | `transcript_error {id, error}` | Voice note not transcribed |
+| adapter → bridge | `agent_message {id, timestamp, text, sessionId?}` | Agent reply, split above 32000 characters |
+| bridge → adapter | `ack {id}` | `agent_message` stored |
+| adapter → bridge | `mirror_message {id, sessionId: "telegram-mirror", role, text, ts}` | Telegram chat line; `ts` in milliseconds |
+| both | `ping` / `pong` | Heartbeat, in addition to native WebSocket pings |
+| bridge → adapter | `error {code, message, id?}` | Logged; the socket stays open |
+
+`attachment`, `choice`, `card`, `voice` and unknown types are ignored. So are
+binary frames. Incoming frames are capped at 64 KiB.
+
+## Updating the host
+
+To deploy new commits **of this fork** on the host, from the checkout root:
+
+```bash
+git pull --ff-only &&
+pnpm install --frozen-lockfile &&
+pnpm run build &&
+pnpm exec tsx scripts/upgrade-state.ts set &&
+bash setup/lib/restart.sh
+```
+
+- `pnpm install` is needed when dependencies changed (the fork added `ws`).
+- The host refuses to start if the commit differs from the one recorded in
+  `data/upgrade-state.json`; `upgrade-state.ts set` records the new one. Run it
+  only after the earlier steps succeeded (the `&&` chain ensures that). See
+  [upgrade-recovery.md](upgrade-recovery.md).
+- `restart.sh` restarts the service and waits for the new host to answer. Then
+  check `logs/nanoclaw.log` for `Nanodeck: connected`.
+- This procedure does not rebuild the agent container image and is not meant for
+  bringing in **upstream** releases: use `/update-nanoclaw` for those.
+
+## Current status
+
+As of 2026-12-23:
+
+- Implemented: text chat, one session per chat, inbound voice notes, Telegram
+  mirror.
+- Not implemented: `attachment`, `choice`, `card` and `voice` frames, outbound
+  files, `status` frames, a limit on parallel sessions.
+- The Telegram channel adapter is not part of this repository. The mirror needs
+  it installed on the host (`/add-telegram`). That install edits tracked files,
+  which can make `git pull` stop on local changes: check `git status` first.
+- Not verified while writing this document: build and tests, the state of the
+  running host, and support for these frames on the Nanodeck side.
+
 ## Tests
 
-`pnpm exec vitest run src/channels/nanodeck.test.ts` — runs the adapter against a
-fake `ws` bridge: Bearer header, ack, dedup, reconnection, disabled-when-unset.
-`src/channels/nanodeck-voice.test.ts` covers voice notes and audio expiry.
+`pnpm exec vitest run src/channels/nanodeck src/modules/telegram-mirror`
+
+The adapter tests run against a fake `ws` bridge (Bearer header, ack, dedup,
+reconnection, disabled-when-unset); the others cover session routing, voice
+notes, audio expiry and the Telegram mirror.
