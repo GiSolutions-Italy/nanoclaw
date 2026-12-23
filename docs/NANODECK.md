@@ -8,6 +8,7 @@ This fork (`GiSolutions-Italy/nanoclaw`) adds the following to upstream NanoClaw
 | Nanodeck web channel adapter | `src/channels/nanodeck.ts`, one import in `src/channels/index.ts` |
 | One agent session per Nanodeck chat | `src/channels/nanodeck.ts` |
 | Inbound voice notes | `src/channels/nanodeck-voice.ts` |
+| Questions and approval cards with buttons | `src/channels/nanodeck.ts`, `src/channels/nanodeck-cards.ts` |
 | Telegram mirror module | `src/modules/telegram-mirror/`, one import in `src/modules/index.ts` |
 | Dependencies | `ws`, `@types/ws` (`package.json`, `pnpm-lock.yaml`) |
 | Tests | `src/channels/nanodeck*.test.ts`, `src/modules/telegram-mirror/index.test.ts` |
@@ -20,9 +21,10 @@ exposes a WebSocket endpoint that NanoClaw **dials out to**; the adapter lives i
 (`docs/PROTOCOL.md` in the nanodeck repo).
 
 It is a single-user channel: one private chat (`platform_id` = `main`), every
-inbound message attributed to `nanodeck:gianluca`. Text and inbound voice notes
-are supported; `attachment`, `choice`, `card` and `voice` frame types, and
-non-text agent output, are ignored (debug log only).
+inbound message attributed to `nanodeck:gianluca`. Text, inbound voice notes,
+agent questions and approval cards are supported; `attachment`, `choice`, `card`
+and `voice` frame types, and other non-text agent output (such as `send_card`
+display cards), are ignored (debug log only).
 
 ## Configuration
 
@@ -83,6 +85,58 @@ would run code an agent can change. Copy the script somewhere only you can edit.
 `VOICE_RETENTION_DAYS` (default 5, `0` = never) expires the `nanodeck-voice-*`
 files in session inboxes, at startup and every 6 hours. The transcript stays in
 the session history. The bridge expires its own copies.
+
+## Questions and approvals
+
+An agent's `ask_user_question` and the host's approval cards are sent as
+`ask_card`; the button pressed comes back as `ask_response` and follows the same
+host path as a Telegram button (`onAction`), with the same authorization checks.
+
+| `ask_card` field | Value |
+|------------------|-------|
+| `id` | The question or approval id; `ask_response` returns it |
+| `chatId` | The Nanodeck chat (thread) the card belongs to, or `main` when it has none |
+| `kind` | `question` for cards an agent asks, `approval` for cards the host builds |
+| `title`, `text` | Card heading and body |
+| `options` | `[{label, value}]` |
+| `timeoutSec` | Only if the payload carries one; no current producer sets it |
+
+- An approval that has `approve` and `reject` shows exactly **Approve** and
+  **Reject**; "Reject with reason…" is not offered. Other host cards (channel
+  registration) keep their own options.
+- The same `id` can arrive again with new options (channel registration's
+  "choose an agent" step): replace the card.
+- There is no frame to update a card. When the host would redraw one (gateway
+  approval decided or timed out), it sends `<title>: <resolution>` as an
+  `agent_message`. A refused answer, or one to a request that no longer exists,
+  also gets a short `agent_message`. Other expiries (a question the agent stopped
+  waiting for) send nothing.
+- `ask_response` is not acked and cards are not queued for replay: a press made
+  while the link is down must be repeated, if the bridge does not resend it.
+- A card that cannot be sent because the bridge is down is treated like any
+  failed delivery: agent questions are retried; host approval requests fail and
+  the agent is told.
+
+### Who receives approval cards
+
+Questions go to the chat the agent is talking in. **Approval cards go to an
+approver**: the host picks an owner or admin, preferring one on the same channel
+as the conversation that asked. So for approvals raised from Nanodeck chats to
+show up in Nanodeck, `nanodeck:gianluca` needs a role (the user exists after the
+first message from the web UI):
+
+```bash
+ncl roles grant --user nanodeck:gianluca --role owner
+```
+
+Use `--role admin --group <nano-ag-id>` to limit it to one agent group. Without
+the role, approvals keep going to the other approvers (e.g. on Telegram).
+An approval raised elsewhere reaches Nanodeck only if no approver on that
+channel (or earlier in the list) is reachable.
+
+The card lands in the requesting chat when the approval comes from a Nanodeck
+chat; gateway (credential) approvals and approvals from other channels use
+`chatId: main`.
 
 ## Parallel chats
 
@@ -202,6 +256,8 @@ is defined in `src/modules/telegram-mirror/bridge.ts`.
 | adapter → bridge | `mirror_message {id, sessionId: "telegram-mirror", role, text, ts}` | Telegram chat line; `ts` in milliseconds |
 | both | `ping` / `pong` | Heartbeat, in addition to native WebSocket pings |
 | bridge → adapter | `error {code, message, id?}` | Logged; the socket stays open |
+| adapter → bridge | `ask_card {id, chatId, kind, title, text, options, timeoutSec?}` | Question or approval with buttons |
+| bridge → adapter | `ask_response {id, chatId, value}` | Button pressed; `value` is one of the card's options |
 
 `attachment`, `choice`, `card`, `voice` and unknown types are ignored. So are
 binary frames. Incoming frames are capped at 64 KiB.
@@ -233,14 +289,17 @@ bash setup/lib/restart.sh
 As of 2026-12-23:
 
 - Implemented: text chat, one session per chat, inbound voice notes, Telegram
-  mirror.
+  mirror, questions and approval cards (`ask_card` / `ask_response`, adapter
+  side).
 - Not implemented: `attachment`, `choice`, `card` and `voice` frames, outbound
   files, `status` frames, a limit on parallel sessions.
+- `ask_card` / `ask_response` are tested against a fake bridge only; the bridge
+  and web UI side was not checked.
 - The Telegram channel adapter is not part of this repository. The mirror needs
   it installed on the host (`/add-telegram`). That install edits tracked files,
   which can make `git pull` stop on local changes: check `git status` first.
-- Not verified while writing this document: build and tests, the state of the
-  running host, and support for these frames on the Nanodeck side.
+- Not verified: the state of the running host, and support for these frames on
+  the Nanodeck side.
 
 ## Tests
 
@@ -248,4 +307,5 @@ As of 2026-12-23:
 
 The adapter tests run against a fake `ws` bridge (Bearer header, ack, dedup,
 reconnection, disabled-when-unset); the others cover session routing, voice
-notes, audio expiry and the Telegram mirror.
+notes, audio expiry, the Telegram mirror, and questions and approvals through the
+real response handlers.

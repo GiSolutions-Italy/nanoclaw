@@ -13,6 +13,8 @@
  *   bridge → adapter  ack {id}                              (agent_message stored)
  *   adapter → bridge  mirror_message {id, sessionId, role, text, ts}
  *                     (Telegram mirror, see modules/telegram-mirror/bridge.ts)
+ *   adapter → bridge  ask_card {id, chatId, kind, title, text, options, timeoutSec?}
+ *   bridge → adapter  ask_response {id, chatId, value}      (a button was pressed)
  *   both ways         ping / pong (JSON), plus native WS ping frames
  *   bridge → adapter  error {code, message, id?}            (never closes the socket)
  *
@@ -31,8 +33,12 @@
  *
  * Voice notes are acked on arrival, then downloaded, transcribed and passed on as
  * `[voice: <transcript>]` with the audio as an inbox attachment (see
- * nanodeck-voice.ts). `attachment`, `choice`, `card` and `voice` frame types
- * (phase 3) and non-text agent output are ignored with a debug log.
+ * nanodeck-voice.ts).
+ *
+ * Agent questions and approval cards go out as `ask_card` (see
+ * nanodeck-cards.ts); an `ask_response` reaches the host through `onAction`, the
+ * same path as a Telegram button. `attachment`, `choice`, `card` and `voice`
+ * frame types and other non-text agent output are ignored with a debug log.
  *
  * Reliability:
  *  - Reconnects with exponential backoff (+ jitter); the counter resets once a
@@ -58,6 +64,7 @@ import { log } from '../log.js';
 import { getMirrorInboundHandler, MIRROR_SESSION_ID, type MirrorMessage } from '../modules/telegram-mirror/bridge.js';
 import type { ChannelAdapter, ChannelDefaults, ChannelSetup, OutboundMessage } from './adapter.js';
 import { registerChannelAdapter } from './channel-registry.js';
+import { terminalCardText, toAskCard, type AskCard } from './nanodeck-cards.js';
 import {
   DEFAULT_RETENTION_DAYS,
   DEFAULT_TRANSCRIBE_SCRIPT,
@@ -75,7 +82,8 @@ export const NANODECK_TOKEN_ENV = 'NANODECK_ADAPTER_TOKEN';
 /** The single private chat. */
 export const PLATFORM_ID = 'main';
 const SENDER_NAME = 'Gianluca';
-const SENDER_ID = 'nanodeck:gianluca';
+const SENDER_HANDLE = 'gianluca';
+const SENDER_ID = `nanodeck:${SENDER_HANDLE}`;
 
 /** Protocol limits. */
 const MAX_FRAME_BYTES = 64 * 1024;
@@ -83,10 +91,11 @@ const MAX_AGENT_TEXT = 32000;
 const MAX_USER_TEXT = 8000;
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
-/** Frame types the protocol reserves for phase 3; ignored for now. */
+/** Frame types the protocol reserves and this adapter does not handle. */
 const PHASE3_TYPES = new Set(['attachment', 'choice', 'card', 'voice']);
 
 const SEEN_IDS_MAX = 2000;
+const CARDS_MAX = 500;
 const SWEEP_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
 /**
@@ -159,7 +168,9 @@ export function resolveNanodeckConfig(): { url: string; token: string } | null {
 function extractText(message: OutboundMessage): string | null {
   const content = message.content as Record<string, unknown> | string | undefined;
   if (typeof content === 'string') return content;
-  if (content && typeof content === 'object' && typeof content.text === 'string') return content.text;
+  if (content && typeof content === 'object') {
+    return terminalCardText(content) ?? (typeof content.text === 'string' ? content.text : null);
+  }
   return null;
 }
 
@@ -222,6 +233,12 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
     seen.add(id);
     if (seen.size > SEEN_IDS_MAX) seen.delete(seen.values().next().value as string);
   };
+
+  /**
+   * Cards sent by this process, by question id: where each went and what it
+   * offered. Lost on restart; the host still decides whether an answer counts.
+   */
+  const cards = new Map<string, { messageId: string; threadId: string | null; values: Set<string> }>();
 
   function sendFrame(frame: Record<string, unknown>): boolean {
     if (!ws || ws.readyState !== WebSocket.OPEN) return false;
@@ -348,13 +365,71 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
       case 'user_message':
         await handleUserMessage(frame);
         return;
+      case 'ask_response':
+        handleAskResponse(frame);
+        return;
       default:
         if (typeof type === 'string' && PHASE3_TYPES.has(type)) {
-          log.debug('Nanodeck: ignoring unsupported frame type (text only for now)', { type });
+          log.debug('Nanodeck: ignoring unsupported frame type', { type });
         } else {
           log.debug('Nanodeck: ignoring unknown frame type', { type: typeof type === 'string' ? type : typeof type });
         }
     }
+  }
+
+  /** Not awaited: an approved action can be slow and must not hold up later frames. */
+  function handleAskResponse(frame: Record<string, unknown>): void {
+    const { id, chatId, value } = frame;
+    if (typeof id !== 'string' || !id || typeof value !== 'string' || !config) {
+      log.debug('Nanodeck: dropping invalid ask_response');
+      return;
+    }
+    const card = cards.get(id);
+    if (card && !card.values.has(value)) {
+      log.warn('Nanodeck: dropping ask_response with a value the card did not offer', { id });
+      return;
+    }
+    const threadId = card
+      ? card.threadId
+      : typeof chatId === 'string' && chatId !== PLATFORM_ID && ID_RE.test(chatId)
+        ? chatId
+        : null;
+    // The bare handle, as a Telegram click carries: the host adds the channel prefix.
+    const decided = config.onAction(id, value, SENDER_HANDLE, {
+      instance: 'nanodeck',
+      platformId: PLATFORM_ID,
+      threadId,
+      messageId: card?.messageId,
+    });
+    void Promise.resolve(decided)
+      .then((outcome) => {
+        // The other outcomes need no word: the choice stands, or nothing changed.
+        if (outcome !== 'refused' && outcome !== 'closed') return;
+        sendFrame({
+          type: 'agent_message',
+          id: `n-${randomUUID()}`,
+          timestamp: new Date().toISOString(),
+          text:
+            outcome === 'refused'
+              ? 'You are not authorized to answer this request.'
+              : 'This request is no longer available.',
+          ...(threadId !== null && { sessionId: threadId }),
+        });
+      })
+      .catch((err) => log.error('Nanodeck: ask_response handling failed', { id, err }));
+  }
+
+  function sendCard(threadId: string | null, card: AskCard, deliveryId: string | undefined): string {
+    const chat = threadId !== null && ID_RE.test(threadId) ? threadId : null;
+    if (!sendFrame({ type: 'ask_card', chatId: chat ?? PLATFORM_ID, ...card })) {
+      throw new Error('Nanodeck bridge not connected');
+    }
+    // Unique per send: the host tells a replaced card from its successor by it.
+    const messageId = `c-${deliveryId?.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 54) || randomUUID()}`;
+    cards.delete(card.id);
+    cards.set(card.id, { messageId, threadId: chat, values: new Set(card.options.map((o) => o.value)) });
+    if (cards.size > CARDS_MAX) cards.delete(cards.keys().next().value as string);
+    return messageId;
   }
 
   async function handleUserMessage(frame: Record<string, unknown>): Promise<void> {
@@ -547,6 +622,12 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
 
     isConnected,
 
+    // Lets the host cold-DM the one user (approval cards): their DM is the single chat.
+    async openDM(handle: string): Promise<string> {
+      if (handle !== SENDER_HANDLE) throw new Error('Nanodeck has a single user');
+      return PLATFORM_ID;
+    },
+
     sendMirror({ id, role, text, ts }: MirrorMessage): boolean {
       return chunkText(text, MAX_AGENT_TEXT).every((chunk, i) =>
         sendFrame({
@@ -562,6 +643,15 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
 
     async deliver(platformId, threadId, message: OutboundMessage): Promise<string | undefined> {
       if (platformId !== PLATFORM_ID) return undefined;
+      const content = message.content as Record<string, unknown> | null;
+      if (content && typeof content === 'object' && content.type === 'ask_question') {
+        const card = toAskCard(content);
+        if (!card) {
+          log.error('Nanodeck: ask_question missing id, title or options; not sent');
+          return undefined;
+        }
+        return sendCard(threadId, card, message.deliveryId);
+      }
       const text = extractText(message);
       if (text === null || text.trim() === '') {
         log.debug('Nanodeck: nothing to send (text only for now)', { kind: message.kind });
