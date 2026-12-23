@@ -8,6 +8,7 @@ This fork (`GiSolutions-Italy/nanoclaw`) adds the following to upstream NanoClaw
 | Nanodeck web channel adapter | `src/channels/nanodeck.ts`, one import in `src/channels/index.ts` |
 | One agent session per Nanodeck chat | `src/channels/nanodeck.ts` |
 | Inbound voice notes | `src/channels/nanodeck-voice.ts` |
+| Choice questions and approval cards | `src/channels/nanodeck-choice.ts`; a `timeoutSec` field in `src/gateway-approval-coordinator.ts` and `container/agent-runner/src/mcp-tools/interactive.ts` |
 | Telegram mirror module | `src/modules/telegram-mirror/`, one import in `src/modules/index.ts` |
 | Dependencies | `ws`, `@types/ws` (`package.json`, `pnpm-lock.yaml`) |
 | Tests | `src/channels/nanodeck*.test.ts`, `src/modules/telegram-mirror/index.test.ts` |
@@ -21,8 +22,10 @@ exposes a WebSocket endpoint that NanoClaw **dials out to**; the adapter lives i
 
 It is a single-user channel: one private chat (`platform_id` = `main`), every
 inbound message attributed to `nanodeck:gianluca`. Text and inbound voice notes
-are supported; `attachment`, `choice`, `card` and `voice` frame types, and
-non-text agent output, are ignored (debug log only).
+are supported, as are questions with options (see
+[Choice questions](#choice-questions)); `attachment`, `choice`, `card` and
+`voice` frame types, and other non-text agent output, are ignored (debug log
+only).
 
 ## Configuration
 
@@ -83,6 +86,59 @@ would run code an agent can change. Copy the script somewhere only you can edit.
 `VOICE_RETENTION_DAYS` (default 5, `0` = never) expires the `nanodeck-voice-*`
 files in session inboxes, at startup and every 6 hours. The transcript stays in
 the session history. The bridge expires its own copies.
+
+## Choice questions
+
+`ask_user_question` and approval cards delivered to Nanodeck leave as
+`choice_request`; the bridge answers with `choice_response`.
+
+```json
+{"type": "choice_request", "id": "msg-…", "sessionId": "chat-a", "title": "Confirm",
+ "question": "Delete it?", "options": [{"label": "Delete", "value": "del"}], "timeoutSec": 300}
+{"type": "choice_response", "id": "msg-…", "value": "del"}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `id` | The host's question or approval id. A later `choice_request` with the same id replaces the earlier one |
+| `sessionId` | Nanodeck chat; absent when the question belongs to no chat (the bridge picks one) |
+| `title`, `question` | Text to show; `question` may contain Markdown and may be empty |
+| `options` | `label` is the button text, `value` is what to send back, unchanged |
+| `timeoutSec` | Seconds, from receipt, for which the adapter accepts an answer |
+| `value` (response) | Must equal one of the `value`s offered |
+
+**Answers** reach the host exactly like a Telegram button click, as
+`nanodeck:gianluca`. Core decides who may answer and what happens next. There is
+no reply frame; the bridge should close the question once it has sent the answer.
+
+- Refused (not an approver): a text `agent_message` says so and the question
+  stays answerable.
+- Request gone: a text `agent_message` says `No longer available`.
+- Nothing decided (for example a failed write): the same answer can be sent again.
+
+**Ignored** (log only, nothing sent back): unknown `id`, expired `id`, a `value`
+that was not offered, a repeated answer, a malformed frame.
+
+**Timeouts.** `ask_user_question` sends its own timeout (default 300 s). Gateway
+approvals send the time left before the host expires them, and on expiry a text
+`agent_message` reports the outcome. Other approval cards have no host deadline:
+they get 86400 s. A timeout answers nothing on the user's behalf; after it the
+adapter just rejects the answer (the bridge should disable the buttons), and a
+module approval stays pending in the host (`ncl approvals list`).
+
+**Limits.** Open questions are held in memory. After a host restart, an answer is
+checked against the host database, so a still-pending question remains
+answerable, without its `sessionId` and without the earlier timeout. A
+`choice_request` is not acked or resent by the adapter: once written to the
+socket it counts as delivered.
+
+**Which questions arrive here.** An agent's question goes to the chat it is
+working in. Approval cards go to an approver's DM, preferring the channel the
+request came from, so they reach Nanodeck only if `nanodeck:gianluca` is an
+owner or admin (`ncl roles grant --user nanodeck:gianluca --role owner`, or
+`--role admin --group <agent-group-id>`). Otherwise they keep going to Telegram,
+and a click from Nanodeck would be refused. Questions from the mirrored Telegram
+session stay in Telegram: the mirror copies text only.
 
 ## Parallel chats
 
@@ -199,6 +255,8 @@ is defined in `src/modules/telegram-mirror/bridge.ts`.
 | adapter → bridge | `transcript_error {id, error}` | Voice note not transcribed |
 | adapter → bridge | `agent_message {id, timestamp, text, sessionId?}` | Agent reply, split above 32000 characters |
 | bridge → adapter | `ack {id}` | `agent_message` stored |
+| adapter → bridge | `choice_request {id, sessionId?, title, question, options, timeoutSec}` | Question with options |
+| bridge → adapter | `choice_response {id, value}` | Its answer |
 | adapter → bridge | `mirror_message {id, sessionId: "telegram-mirror", role, text, ts}` | Telegram chat line; `ts` in milliseconds |
 | both | `ping` / `pong` | Heartbeat, in addition to native WebSocket pings |
 | bridge → adapter | `error {code, message, id?}` | Logged; the socket stays open |
@@ -233,7 +291,7 @@ bash setup/lib/restart.sh
 As of 2026-12-23:
 
 - Implemented: text chat, one session per chat, inbound voice notes, Telegram
-  mirror.
+  mirror, choice questions and approval cards.
 - Not implemented: `attachment`, `choice`, `card` and `voice` frames, outbound
   files, `status` frames, a limit on parallel sessions.
 - The Telegram channel adapter is not part of this repository. The mirror needs
@@ -248,4 +306,4 @@ As of 2026-12-23:
 
 The adapter tests run against a fake `ws` bridge (Bearer header, ack, dedup,
 reconnection, disabled-when-unset); the others cover session routing, voice
-notes, audio expiry and the Telegram mirror.
+notes, audio expiry, choice questions and the Telegram mirror.

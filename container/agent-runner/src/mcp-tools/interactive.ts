@@ -233,6 +233,8 @@ export const askUserQuestion: McpToolDefinition = {
         title,
         question,
         options,
+        // For channels that show a countdown (Nanodeck).
+        timeoutSec: timeout / 1000,
       }),
     });
 

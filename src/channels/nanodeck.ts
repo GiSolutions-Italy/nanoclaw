@@ -11,6 +11,8 @@
  *   adapter → bridge  ack {id}                              (message taken in charge)
  *   adapter → bridge  agent_message {id, timestamp, text, sessionId?}
  *   bridge → adapter  ack {id}                              (agent_message stored)
+ *   adapter → bridge  choice_request {id, sessionId?, title, question, options, timeoutSec}
+ *   bridge → adapter  choice_response {id, value}           (see nanodeck-choice.ts)
  *   adapter → bridge  mirror_message {id, sessionId, role, text, ts}
  *                     (Telegram mirror, see modules/telegram-mirror/bridge.ts)
  *   both ways         ping / pong (JSON), plus native WS ping frames
@@ -31,8 +33,10 @@
  *
  * Voice notes are acked on arrival, then downloaded, transcribed and passed on as
  * `[voice: <transcript>]` with the audio as an inbox attachment (see
- * nanodeck-voice.ts). `attachment`, `choice`, `card` and `voice` frame types
- * (phase 3) and non-text agent output are ignored with a debug log.
+ * nanodeck-voice.ts). Questions with options (ask_user_question, approval
+ * cards) go out as choice_request and their answers reach the host like a button
+ * click (see nanodeck-choice.ts). `attachment`, `choice`, `card` and `voice`
+ * frame types and other non-text agent output are ignored with a debug log.
  *
  * Reliability:
  *  - Reconnects with exponential backoff (+ jitter); the counter resets once a
@@ -58,6 +62,7 @@ import { log } from '../log.js';
 import { getMirrorInboundHandler, MIRROR_SESSION_ID, type MirrorMessage } from '../modules/telegram-mirror/bridge.js';
 import type { ChannelAdapter, ChannelDefaults, ChannelSetup, OutboundMessage } from './adapter.js';
 import { registerChannelAdapter } from './channel-registry.js';
+import { createChoices, type ChoiceLookup } from './nanodeck-choice.js';
 import {
   DEFAULT_RETENTION_DAYS,
   DEFAULT_TRANSCRIBE_SCRIPT,
@@ -83,7 +88,7 @@ const MAX_AGENT_TEXT = 32000;
 const MAX_USER_TEXT = 8000;
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
-/** Frame types the protocol reserves for phase 3; ignored for now. */
+/** Frame types the protocol reserves and this adapter does not handle yet. */
 const PHASE3_TYPES = new Set(['attachment', 'choice', 'card', 'voice']);
 
 const SEEN_IDS_MAX = 2000;
@@ -125,6 +130,8 @@ export interface NanodeckOptions {
   /** Days to keep voice audio in session inboxes; 0 keeps it forever. */
   voiceRetentionDays?: number;
   sessionsDir?: string;
+  /** Finds a question this process did not send (asked before a restart). */
+  lookupQuestion?: ChoiceLookup;
 }
 
 const setting = (key: string): string | undefined => (process.env[key] ?? envValue(key))?.trim() || undefined;
@@ -215,6 +222,26 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
   const unsent: Record<string, unknown>[] = [];
   let abort = new AbortController();
   let sweepTimer: NodeJS.Timeout | null = null;
+
+  const choices = createChoices({
+    platformId: PLATFORM_ID,
+    userId: SENDER_ID,
+    instance: 'nanodeck',
+    send: sendFrame,
+    onAction: (...args) => config?.onAction(...args),
+    notify: (threadId, id, text) => {
+      // Best effort, and kept like a transcript when the link is down.
+      const session = threadId !== null && ID_RE.test(threadId) ? { sessionId: threadId } : {};
+      sendOrKeep({
+        type: 'agent_message',
+        id: `n-${id.slice(0, 50)}-${randomUUID().slice(0, 8)}`,
+        timestamp: new Date().toISOString(),
+        text,
+        ...session,
+      });
+    },
+    ...(opts.lookupQuestion && { lookup: opts.lookupQuestion }),
+  });
 
   /** Ids already handed to the host (insertion-ordered, capped). */
   const seen = new Set<string>();
@@ -348,9 +375,16 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
       case 'user_message':
         await handleUserMessage(frame);
         return;
+      case 'choice_response':
+        if (typeof frame.id === 'string' && ID_RE.test(frame.id) && typeof frame.value === 'string') {
+          await choices.respond(frame.id, frame.value);
+        } else {
+          log.debug('Nanodeck: dropping invalid choice_response');
+        }
+        return;
       default:
         if (typeof type === 'string' && PHASE3_TYPES.has(type)) {
-          log.debug('Nanodeck: ignoring unsupported frame type (text only for now)', { type });
+          log.debug('Nanodeck: ignoring unsupported frame type', { type });
         } else {
           log.debug('Nanodeck: ignoring unknown frame type', { type: typeof type === 'string' ? type : typeof type });
         }
@@ -522,6 +556,7 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
     async teardown(): Promise<void> {
       stopped = true;
       abort.abort();
+      choices.clear();
       if (sweepTimer) clearInterval(sweepTimer);
       sweepTimer = null;
       if (reconnectTimer) clearTimeout(reconnectTimer);
@@ -547,6 +582,12 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
 
     isConnected,
 
+    // The DM chat id is not the user handle: approval cards for nanodeck:gianluca go to `main`.
+    async openDM(userHandle: string): Promise<string> {
+      if (`nanodeck:${userHandle}` !== SENDER_ID) throw new Error('Unknown Nanodeck user');
+      return PLATFORM_ID;
+    },
+
     sendMirror({ id, role, text, ts }: MirrorMessage): boolean {
       return chunkText(text, MAX_AGENT_TEXT).every((chunk, i) =>
         sendFrame({
@@ -562,6 +603,8 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
 
     async deliver(platformId, threadId, message: OutboundMessage): Promise<string | undefined> {
       if (platformId !== PLATFORM_ID) return undefined;
+      const handled = choices.deliver(threadId !== null && ID_RE.test(threadId) ? threadId : null, message);
+      if (handled) return handled.messageId;
       const text = extractText(message);
       if (text === null || text.trim() === '') {
         log.debug('Nanodeck: nothing to send (text only for now)', { kind: message.kind });

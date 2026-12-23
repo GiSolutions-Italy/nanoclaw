@@ -465,6 +465,8 @@ async function processGatewayRequest(
             title: presentation.title,
             question: presentation.question,
             options: OPTIONS,
+            // For channels that show a countdown (Nanodeck).
+            timeoutSec: Math.max(1, Math.ceil((deadline - Date.now()) / 1000)),
           }),
           undefined,
           target.messagingGroup.instance,
