@@ -8,6 +8,7 @@ This fork (`GiSolutions-Italy/nanoclaw`) adds the following to upstream NanoClaw
 | Nanodeck web channel adapter | `src/channels/nanodeck.ts`, one import in `src/channels/index.ts` |
 | One agent session per Nanodeck chat | `src/channels/nanodeck.ts` |
 | Inbound voice notes | `src/channels/nanodeck-voice.ts` |
+| Buttons and approval cards | `src/channels/nanodeck.ts`, `src/channels/nanodeck-cards.ts` |
 | Telegram mirror module | `src/modules/telegram-mirror/`, one import in `src/modules/index.ts` |
 | Dependencies | `ws`, `@types/ws` (`package.json`, `pnpm-lock.yaml`) |
 | Tests | `src/channels/nanodeck*.test.ts`, `src/modules/telegram-mirror/index.test.ts` |
@@ -21,8 +22,9 @@ exposes a WebSocket endpoint that NanoClaw **dials out to**; the adapter lives i
 
 It is a single-user channel: one private chat (`platform_id` = `main`), every
 inbound message attributed to `nanodeck:gianluca`. Text and inbound voice notes
-are supported; `attachment`, `choice`, `card` and `voice` frame types, and
-non-text agent output, are ignored (debug log only).
+are supported, as are [buttons and cards](#buttons-and-cards); `attachment`,
+`choice`, `card` and `voice` frame types, outbound files and reactions are
+ignored (debug log only).
 
 ## Configuration
 
@@ -83,6 +85,59 @@ would run code an agent can change. Copy the script somewhere only you can edit.
 `VOICE_RETENTION_DAYS` (default 5, `0` = never) expires the `nanodeck-voice-*`
 files in session inboxes, at startup and every 6 hours. The transcript stays in
 the session history. The bridge expires its own copies.
+
+## Buttons and cards
+
+Buttons use the same path as on Telegram (`chat-sdk-bridge.ts`): the host sends
+an `ask_question`, the click comes back through `onAction`, and the core
+response handlers authorize and apply it.
+
+**Card with buttons** (an agent's `ask_user_question`, or an admin approval):
+
+```json
+{"type": "choice_request", "id": "appr-…", "sessionId": "<chat id>",
+ "title": "…", "question": "…",
+ "options": [{"label": "Approve", "value": "approve"}, {"label": "Reject", "value": "reject"}],
+ "kind": "approval"}
+```
+
+- `id` is the host's question id, so a click still works after a host restart.
+  The same `id` can be sent again with new options (the "choose an agent" step
+  of a channel registration): the bridge must then replace the card.
+- `sessionId` is **omitted** when the card belongs to no Nanodeck chat (for
+  example an approval asked from Telegram or by a scheduled task), as for
+  `agent_message`: the bridge picks the chat.
+- `kind: "approval"` marks host-built admin cards; agent questions have no
+  `kind`. Approval cards can have more than two buttons ("Reject with reason…";
+  the next message typed in the chat is then taken as the reason).
+- `question` can contain untrusted values (command arguments, sender names):
+  the bridge should show approval text as plain text.
+
+**Click:** `{"type": "choice_response", "id": "…", "sessionId": "…", "value": "approve"}`.
+The adapter drops a `value` the card does not offer and passes the rest to the
+core as a click by `nanodeck:gianluca`. It sends no `ack`.
+
+**After the click.** There is no frame to update a card: the bridge marks it
+answered itself. A click from someone who may not answer, or on a request that
+no longer exists, is answered with a short `agent_message`. Gateway approvals
+also send their outcome (approved, rejected, timed out) as an `agent_message`,
+where Telegram would edit the card. A gateway request that needs its own
+presentation (`displayFields`) is not shown, and so is not approved.
+
+**Cards without buttons** (`send_card`, or a question with no options) are sent
+as an `agent_message`: title, description, content, and link actions as
+`label: url`. A chart keeps only its title.
+
+**Who receives approvals.** Approval cards go to an admin or owner, preferring
+one on the channel the request came from. For them to reach Nanodeck, the
+Nanodeck user needs a role (it exists after its first message):
+
+```bash
+ncl roles grant --user nanodeck:gianluca --role owner
+```
+
+With a Telegram owner as well, requests from Telegram still go to Telegram.
+Cards sent to Telegram are not mirrored to Nanodeck.
 
 ## Parallel chats
 
@@ -199,6 +254,8 @@ is defined in `src/modules/telegram-mirror/bridge.ts`.
 | adapter → bridge | `transcript_error {id, error}` | Voice note not transcribed |
 | adapter → bridge | `agent_message {id, timestamp, text, sessionId?}` | Agent reply, split above 32000 characters |
 | bridge → adapter | `ack {id}` | `agent_message` stored |
+| adapter → bridge | `choice_request {id, sessionId?, title, question, options: [{label, value}], kind?}` | Card with buttons; `kind` is `approval` or absent |
+| bridge → adapter | `choice_response {id, sessionId?, value}` | Button click |
 | adapter → bridge | `mirror_message {id, sessionId: "telegram-mirror", role, text, ts}` | Telegram chat line; `ts` in milliseconds |
 | both | `ping` / `pong` | Heartbeat, in addition to native WebSocket pings |
 | bridge → adapter | `error {code, message, id?}` | Logged; the socket stays open |
@@ -233,19 +290,19 @@ bash setup/lib/restart.sh
 As of 2026-12-23:
 
 - Implemented: text chat, one session per chat, inbound voice notes, Telegram
-  mirror.
+  mirror, buttons and approval cards.
 - Not implemented: `attachment`, `choice`, `card` and `voice` frames, outbound
   files, `status` frames, a limit on parallel sessions.
 - The Telegram channel adapter is not part of this repository. The mirror needs
   it installed on the host (`/add-telegram`). That install edits tracked files,
   which can make `git pull` stop on local changes: check `git status` first.
-- Not verified while writing this document: build and tests, the state of the
-  running host, and support for these frames on the Nanodeck side.
+- Not verified: the state of the running host, and support for these frames on
+  the Nanodeck side.
 
 ## Tests
 
 `pnpm exec vitest run src/channels/nanodeck src/modules/telegram-mirror`
 
 The adapter tests run against a fake `ws` bridge (Bearer header, ack, dedup,
-reconnection, disabled-when-unset); the others cover session routing, voice
-notes, audio expiry and the Telegram mirror.
+reconnection, disabled-when-unset); the others cover session routing, buttons
+and approvals, voice notes, audio expiry and the Telegram mirror.

@@ -1,0 +1,293 @@
+/**
+ * Nanodeck buttons: ask_question → choice_request, choice_response → onAction,
+ * end to end through the real approval and question handlers.
+ *
+ * Kill conditions: remove `openDM` and the approval cases go red (the card is
+ * addressed to a chat that does not exist); drop the value check and the
+ * unknown-value case rejects the approval; stop calling onAction and every
+ * click case goes red.
+ */
+import type { AddressInfo } from 'net';
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { WebSocketServer, type WebSocket as ServerSocket } from 'ws';
+
+vi.mock('../env.js', () => ({ envValue: () => undefined, readEnvFile: () => ({}) }));
+vi.mock('../container-runner.js', () => ({ wakeContainer: vi.fn().mockResolvedValue(undefined) }));
+vi.mock('../session-manager.js', async () => ({
+  ...(await vi.importActual('../session-manager.js')),
+  writeSessionMessage: vi.fn().mockResolvedValue(undefined),
+}));
+
+import { closeDb, createAgentGroup, initTestDb, runMigrations } from '../db/index.js';
+import { createPendingQuestion, createSession, getPendingApprovalsByAction, getSession } from '../db/sessions.js';
+import { setDeliveryAdapter } from '../delivery.js';
+import { registerApprovalHandler, requestApproval } from '../modules/approvals/primitive.js';
+import { handleApprovalsResponse } from '../modules/approvals/response-handler.js';
+import { grantRole } from '../modules/permissions/db/user-roles.js';
+import { upsertUser } from '../modules/permissions/db/users.js';
+import '../modules/interactive/index.js';
+import { dispatchResponse, registerResponseHandler } from '../response-registry.js';
+import { writeSessionMessage } from '../session-manager.js';
+import type { ChannelSetup, OutboundMessage } from './adapter.js';
+import { getChannelAdapterExact, initChannelAdapters, teardownChannelAdapters } from './channel-registry.js';
+import './nanodeck.js';
+
+registerResponseHandler(handleApprovalsResponse);
+const approved = vi.fn(async () => {});
+registerApprovalHandler('test_action', approved);
+
+type Frame = Record<string, unknown>;
+
+let wss: WebSocketServer;
+let socket: ServerSocket;
+let frames: Frame[];
+let onAction: ReturnType<typeof vi.fn<ChannelSetup['onAction']>>;
+
+const until = async (cond: () => boolean | Promise<boolean>, ms = 3000) => {
+  const end = Date.now() + ms;
+  while (!(await cond())) {
+    if (Date.now() > end) throw new Error('timed out waiting for condition');
+    await new Promise((r) => setTimeout(r, 10));
+  }
+};
+
+const adapter = () => getChannelAdapterExact('nanodeck')!;
+const deliver = (content: unknown, threadId: string | null = null, deliveryId?: string) =>
+  adapter().deliver('main', threadId, { kind: 'chat-sdk', content, deliveryId } as OutboundMessage);
+const framesOf = (type: string) => frames.filter((f) => f.type === type);
+const click = (frame: Frame) => socket.send(JSON.stringify({ type: 'choice_response', ...frame }));
+/** Frames are handled in order, so a pong means the clicks before it were handled. */
+const settled = async () => {
+  const before = framesOf('pong').length;
+  socket.send(JSON.stringify({ type: 'ping' }));
+  await until(() => framesOf('pong').length > before);
+};
+
+const now = () => new Date().toISOString();
+
+beforeEach(async () => {
+  approved.mockClear();
+  vi.mocked(writeSessionMessage).mockClear();
+  await runMigrations(await initTestDb());
+  await createAgentGroup({ id: 'ag-1', name: 'Agent', folder: 'agent', agent_provider: null, created_at: now() });
+  await createSession({
+    id: 'sess-1',
+    agent_group_id: 'ag-1',
+    messaging_group_id: null,
+    thread_id: null,
+    agent_provider: null,
+    status: 'active',
+    container_status: 'stopped',
+    last_active: now(),
+    created_at: now(),
+  });
+  await upsertUser({ id: 'nanodeck:gianluca', kind: 'nanodeck', display_name: 'Gianluca', created_at: now() });
+  await grantRole({
+    user_id: 'nanodeck:gianluca',
+    role: 'owner',
+    agent_group_id: null,
+    granted_by: null,
+    granted_at: now(),
+  });
+
+  frames = [];
+  wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise<void>((r) => wss.once('listening', () => r()));
+  wss.on('connection', (s) => {
+    socket = s;
+    s.on('message', (d) => frames.push(JSON.parse(d.toString())));
+  });
+  process.env.NANODECK_ADAPTER_URL = `ws://127.0.0.1:${(wss.address() as AddressInfo).port}/ws/adapter`;
+  process.env.NANODECK_ADAPTER_TOKEN = 'test-token';
+
+  // The same mapping src/index.ts does.
+  onAction = vi.fn<ChannelSetup['onAction']>((questionId, value, userId, address) =>
+    dispatchResponse({
+      questionId,
+      value,
+      userId,
+      channelType: 'nanodeck',
+      instance: address?.instance,
+      messageId: address?.messageId,
+      platformId: address?.platformId ?? '',
+      threadId: address?.threadId ?? null,
+    }),
+  );
+  await initChannelAdapters(() => ({ onInbound() {}, onInboundEvent() {}, onMetadata() {}, onAction }));
+  setDeliveryAdapter({
+    async deliver(_channelType, _platformId, threadId, _kind, content) {
+      return deliver(JSON.parse(content), threadId);
+    },
+  });
+  await until(() => adapter().isConnected() && socket !== undefined);
+});
+
+afterEach(async () => {
+  await teardownChannelAdapters();
+  for (const c of wss.clients) c.terminate();
+  await new Promise<void>((r) => wss.close(() => r()));
+  await closeDb();
+  delete process.env.NANODECK_ADAPTER_URL;
+  delete process.env.NANODECK_ADAPTER_TOKEN;
+});
+
+const question = {
+  type: 'ask_question',
+  questionId: 'q-1',
+  title: 'Pick one',
+  question: 'Which?',
+  options: ['A', { label: 'Bee', value: 'b' }],
+  fromAgent: true,
+};
+
+describe('nanodeck channel: buttons', () => {
+  it('sends an agent question as a choice_request, without kind', async () => {
+    const messageId = await deliver(question, 'chat-a', 'sess-1:out-1');
+    await until(() => framesOf('choice_request').length === 1);
+    expect(framesOf('choice_request')[0]).toEqual({
+      type: 'choice_request',
+      id: 'q-1',
+      sessionId: 'chat-a',
+      title: 'Pick one',
+      question: 'Which?',
+      options: [
+        { label: 'A', value: 'A' },
+        { label: 'Bee', value: 'b' },
+      ],
+    });
+    expect(messageId).toBe('c-sess-1out-1');
+    expect(framesOf('agent_message')).toHaveLength(0);
+  });
+
+  it('forwards a click to onAction and the answer reaches the agent', async () => {
+    await createPendingQuestion({
+      question_id: 'q-1',
+      session_id: 'sess-1',
+      message_out_id: 'out-1',
+      platform_id: 'main',
+      channel_type: 'nanodeck',
+      thread_id: 'chat-a',
+      title: 'Pick one',
+      options: [{ label: 'Bee', selectedLabel: 'Bee', value: 'b' }],
+      created_at: now(),
+    });
+    const messageId = await deliver(question, 'chat-a');
+    click({ id: 'q-1', sessionId: 'chat-a', value: 'b' });
+    await until(() => vi.mocked(writeSessionMessage).mock.calls.length === 1);
+    expect(onAction).toHaveBeenCalledWith('q-1', 'b', 'nanodeck:gianluca', {
+      instance: 'nanodeck',
+      platformId: 'main',
+      threadId: 'chat-a',
+      messageId,
+    });
+    expect(JSON.parse(vi.mocked(writeSessionMessage).mock.calls[0][2].content)).toMatchObject({
+      type: 'question_response',
+      questionId: 'q-1',
+      selectedOption: 'b',
+    });
+  });
+
+  const requestTestApproval = async () => {
+    await requestApproval({
+      session: (await getSession('sess-1'))!,
+      agentName: 'Agent',
+      action: 'test_action',
+      payload: {},
+      title: 'Install',
+      question: 'Install jq?',
+    });
+    await until(() => framesOf('choice_request').length === 1);
+    return framesOf('choice_request')[0];
+  };
+
+  it('shows an admin approval card with Approve and Reject, and Approve runs the action', async () => {
+    const card = await requestTestApproval();
+    expect(card).toMatchObject({ kind: 'approval', title: 'Install', question: 'Install jq?' });
+    expect(card).not.toHaveProperty('sessionId');
+    expect((card.options as Frame[]).slice(0, 2)).toEqual([
+      { label: 'Approve', value: 'approve' },
+      { label: 'Reject', value: 'reject' },
+    ]);
+    click({ id: card.id, value: 'approve' });
+    await until(async () => (await getPendingApprovalsByAction('test_action')).length === 0);
+    expect(approved).toHaveBeenCalledTimes(1);
+  });
+
+  it('Reject closes the request without running the action', async () => {
+    const card = await requestTestApproval();
+    click({ id: card.id, value: 'reject' });
+    await until(async () => (await getPendingApprovalsByAction('test_action')).length === 0);
+    expect(approved).not.toHaveBeenCalled();
+  });
+
+  it('drops a value the card does not offer, also after a restart', async () => {
+    const card = await requestTestApproval();
+    click({ id: card.id, value: 'yes' });
+    await settled();
+    await teardownChannelAdapters();
+    socket = undefined as never;
+    // A new adapter has no memory of the card: it checks the stored one.
+    await initChannelAdapters(() => ({ onInbound() {}, onInboundEvent() {}, onMetadata() {}, onAction }));
+    await until(() => adapter().isConnected() && socket !== undefined);
+    click({ id: card.id, value: 'yes' });
+    await settled();
+    expect(onAction).not.toHaveBeenCalled();
+    expect(await getPendingApprovalsByAction('test_action')).toHaveLength(1);
+    click({ id: card.id, value: 'approve' });
+    await until(() => approved.mock.calls.length === 1);
+  });
+
+  it.each([
+    ['refused', 'Only an approver can answer this.'],
+    ['closed', 'No longer available'],
+  ] as const)('tells the user when the click was %s', async (outcome, text) => {
+    onAction.mockResolvedValueOnce(outcome);
+    await deliver(question, 'chat-a');
+    click({ id: 'q-1', value: 'b' });
+    await until(() => framesOf('agent_message').length === 1);
+    expect(framesOf('agent_message')[0]).toMatchObject({ text, sessionId: 'chat-a' });
+  });
+
+  it('ignores malformed choice_responses', async () => {
+    click({ id: 'q-1' });
+    click({ value: 'b' });
+    click({ id: 7, value: 'b' });
+    await settled();
+    expect(onAction).not.toHaveBeenCalled();
+  });
+
+  it('does not show a request that needs its own presentation', async () => {
+    await expect(deliver({ ...question, requirePresentation: true })).rejects.toThrow(/presentation/);
+  });
+});
+
+describe('nanodeck channel: cards without buttons', () => {
+  it('sends a send_card card as text, keeping only link actions', async () => {
+    await deliver({
+      type: 'card',
+      card: {
+        title: 'Report',
+        description: 'All good',
+        children: [
+          'line',
+          { text: 'other' },
+          { type: 'Fields', children: [{ type: 'Field', props: { label: 'CPU', value: 3 } }] },
+          { type: 'Table', props: { headers: ['a', 'b'], rows: [[1, 2]] } },
+        ],
+        actions: [{ label: 'Open', url: 'https://example.invalid' }, { label: 'No callback' }],
+      },
+    });
+    await until(() => framesOf('agent_message').length === 1);
+    expect(framesOf('agent_message')[0].text).toBe(
+      'Report\n\nAll good\n\nline\n\nother\n\nCPU: 3\n\na | b\n1 | 2\n\nOpen: https://example.invalid',
+    );
+    expect(framesOf('choice_request')).toHaveLength(0);
+  });
+
+  it('sends a question with no options as text', async () => {
+    await deliver({ ...question, options: [] });
+    await until(() => framesOf('agent_message').length === 1);
+    expect(framesOf('agent_message')[0].text).toBe('Pick one\n\nWhich?');
+  });
+});

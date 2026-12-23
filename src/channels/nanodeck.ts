@@ -14,6 +14,8 @@
  *   adapter → bridge  mirror_message {id, sessionId, role, text, ts}
  *                     (Telegram mirror, see modules/telegram-mirror/bridge.ts)
  *   both ways         ping / pong (JSON), plus native WS ping frames
+ *   adapter → bridge  choice_request {id, sessionId?, title, question, options: [{label, value}], kind?}
+ *   bridge → adapter  choice_response {id, sessionId?, value}   (a button click)
  *   bridge → adapter  error {code, message, id?}            (never closes the socket)
  *
  * Configuration (env or `.env`; the channel stays disabled, silently, if either
@@ -32,7 +34,12 @@
  * Voice notes are acked on arrival, then downloaded, transcribed and passed on as
  * `[voice: <transcript>]` with the audio as an inbox attachment (see
  * nanodeck-voice.ts). `attachment`, `choice`, `card` and `voice` frame types
- * (phase 3) and non-text agent output are ignored with a debug log.
+ * (phase 3) and agent output with neither text nor a card are ignored with a
+ * debug log.
+ *
+ * Buttons work as on the Chat SDK channels (Telegram): an ask_question, approval
+ * cards included, goes out as `choice_request` (see nanodeck-cards.ts) and the
+ * click comes back to the host through `onAction`, which authorizes and decides.
  *
  * Reliability:
  *  - Reconnects with exponential backoff (+ jitter); the counter resets once a
@@ -55,6 +62,7 @@ import WebSocket from 'ws';
 import { DATA_DIR } from '../config.js';
 import { envValue } from '../env.js';
 import { log } from '../log.js';
+import type { ResponseOutcome } from '../response-registry.js';
 import { getMirrorInboundHandler, MIRROR_SESSION_ID, type MirrorMessage } from '../modules/telegram-mirror/bridge.js';
 import type { ChannelAdapter, ChannelDefaults, ChannelSetup, OutboundMessage } from './adapter.js';
 import { registerChannelAdapter } from './channel-registry.js';
@@ -68,6 +76,8 @@ import {
   voiceFileName,
   voiceMime,
 } from './nanodeck-voice.js';
+import { cardText, choiceCard, type ChoiceCard } from './nanodeck-cards.js';
+import { resolveQuestionRender } from './question-render-registry.js';
 
 export const NANODECK_URL_ENV = 'NANODECK_ADAPTER_URL';
 export const NANODECK_TOKEN_ENV = 'NANODECK_ADAPTER_TOKEN';
@@ -87,6 +97,12 @@ const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const PHASE3_TYPES = new Set(['attachment', 'choice', 'card', 'voice']);
 
 const SEEN_IDS_MAX = 2000;
+const SENT_CARDS_MAX = 500;
+/** What a click that decided nothing is answered with (same wording as the Chat SDK bridge). */
+const CLICK_NOTES: Partial<Record<ResponseOutcome, string>> = {
+  refused: 'Only an approver can answer this.',
+  closed: 'No longer available',
+};
 const SWEEP_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
 /**
@@ -159,8 +175,9 @@ export function resolveNanodeckConfig(): { url: string; token: string } | null {
 function extractText(message: OutboundMessage): string | null {
   const content = message.content as Record<string, unknown> | string | undefined;
   if (typeof content === 'string') return content;
-  if (content && typeof content === 'object' && typeof content.text === 'string') return content.text;
-  return null;
+  if (!content || typeof content !== 'object') return null;
+  if (typeof content.text === 'string') return content.text;
+  return cardText(content);
 }
 
 /** Split on paragraph/line/space boundaries where possible so chunks stay under the protocol cap. */
@@ -222,6 +239,12 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
     seen.add(id);
     if (seen.size > SEEN_IDS_MAX) seen.delete(seen.values().next().value as string);
   };
+
+  /**
+   * Cards sent with buttons, by question id (insertion-ordered, capped). Lost on
+   * restart: a later click is then checked against the stored card instead.
+   */
+  const cards = new Map<string, { messageId: string; threadId: string | null; values: string[] }>();
 
   function sendFrame(frame: Record<string, unknown>): boolean {
     if (!ws || ws.readyState !== WebSocket.OPEN) return false;
@@ -348,6 +371,9 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
       case 'user_message':
         await handleUserMessage(frame);
         return;
+      case 'choice_response':
+        await handleChoiceResponse(frame).catch((err) => log.error('Nanodeck: failed to handle a card click', { err }));
+        return;
       default:
         if (typeof type === 'string' && PHASE3_TYPES.has(type)) {
           log.debug('Nanodeck: ignoring unsupported frame type (text only for now)', { type });
@@ -355,6 +381,61 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
           log.debug('Nanodeck: ignoring unknown frame type', { type: typeof type === 'string' ? type : typeof type });
         }
     }
+  }
+
+  async function handleChoiceResponse(frame: Record<string, unknown>): Promise<void> {
+    const { id, value, sessionId } = frame;
+    if (typeof id !== 'string' || !id || typeof value !== 'string') {
+      log.debug('Nanodeck: dropping invalid choice_response');
+      return;
+    }
+    const sent = cards.get(id);
+    const values = sent?.values ?? (await resolveQuestionRender(id))?.options.map((o) => o.value);
+    // Only a button the card really has: a gateway approval reads any other value as a rejection.
+    if (values && !values.includes(value)) {
+      log.warn('Nanodeck: dropping choice_response with a value the card does not offer', { id });
+      return;
+    }
+    if (!config) return;
+    const threadId = typeof sessionId === 'string' && ID_RE.test(sessionId) ? sessionId : (sent?.threadId ?? null);
+    const decided = config.onAction(id, value, SENDER_ID, {
+      instance: 'nanodeck',
+      platformId: PLATFORM_ID,
+      threadId,
+      messageId: sent?.messageId,
+    });
+    // Not awaited: a slow decision must not hold up the frames behind it.
+    void Promise.resolve(decided)
+      .then((outcome) => {
+        const text = outcome ? CLICK_NOTES[outcome] : undefined;
+        if (!text) return;
+        sendOrKeep({
+          type: 'agent_message',
+          id: `n-${randomUUID()}`,
+          timestamp: new Date().toISOString(),
+          text,
+          ...(threadId !== null && { sessionId: threadId }),
+        });
+      })
+      .catch((err) => log.error('Nanodeck: failed to handle a card click', { err }));
+  }
+
+  /** Send a card with buttons; returns the id the host knows this card message by. */
+  function sendChoice(threadId: string | null, card: ChoiceCard, deliveryId: string): string {
+    const { questionId, ...body } = card;
+    const session = threadId !== null && ID_RE.test(threadId) ? threadId : null;
+    const ok = sendFrame({
+      type: 'choice_request',
+      id: questionId,
+      ...(session !== null && { sessionId: session }),
+      ...body,
+    });
+    if (!ok) throw new Error('Nanodeck bridge connection lost while sending');
+    const messageId = `c-${deliveryId}`;
+    cards.delete(questionId);
+    cards.set(questionId, { messageId, threadId: session, values: card.options.map((o) => o.value) });
+    if (cards.size > SENT_CARDS_MAX) cards.delete(cards.keys().next().value as string);
+    return messageId;
   }
 
   async function handleUserMessage(frame: Record<string, unknown>): Promise<void> {
@@ -547,6 +628,13 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
 
     isConnected,
 
+    // Without this the host would take the user handle for the DM's address and
+    // approval cards would go to a chat that does not exist.
+    async openDM(userHandle: string): Promise<string> {
+      if (`nanodeck:${userHandle}` !== SENDER_ID) throw new Error('Unknown Nanodeck user');
+      return PLATFORM_ID;
+    },
+
     sendMirror({ id, role, text, ts }: MirrorMessage): boolean {
       return chunkText(text, MAX_AGENT_TEXT).every((chunk, i) =>
         sendFrame({
@@ -562,9 +650,13 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
 
     async deliver(platformId, threadId, message: OutboundMessage): Promise<string | undefined> {
       if (platformId !== PLATFORM_ID) return undefined;
-      const text = extractText(message);
-      if (text === null || text.trim() === '') {
-        log.debug('Nanodeck: nothing to send (text only for now)', { kind: message.kind });
+      const content = message.content as Record<string, unknown> | null;
+      const card = content && typeof content === 'object' ? choiceCard(content) : null;
+      // Same rule as the Chat SDK bridge: a request that needs its own presentation is never shown without it.
+      if (card && content?.requirePresentation) throw new Error('Approval presentation adapter is unavailable');
+      const text = card ? '' : extractText(message);
+      if (!card && (text === null || text.trim() === '')) {
+        log.debug('Nanodeck: nothing to send', { kind: message.kind });
         return undefined;
       }
       if (message.files?.length) {
@@ -577,7 +669,8 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
 
       // Stable per delivery: a retried delivery reuses the ids and the bridge de-duplicates.
       const base = (message.deliveryId ?? randomUUID()).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 54) || randomUUID();
-      const chunks = chunkText(text, MAX_AGENT_TEXT);
+      if (card) return sendChoice(threadId, card, base);
+      const chunks = chunkText(text as string, MAX_AGENT_TEXT);
       // Non-bridge thread ids (e.g. the host's `system:` namespace) are not chat ids.
       const session = threadId !== null && ID_RE.test(threadId) ? { sessionId: threadId } : {};
       let firstId: string | undefined;
