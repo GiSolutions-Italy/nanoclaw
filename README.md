@@ -299,3 +299,5 @@ See [CHANGELOG.md](CHANGELOG.md) for breaking changes, or the [full release hist
 MIT
 
 <img referrerpolicy="no-referrer-when-downgrade" src="https://static.scarf.sh/a.png?x-pxid=47894bd5-353b-42fe-bb97-74144e6df0bf" />
+
+Local changes in this fork: [docs/NANODECK.md](docs/NANODECK.md).
