@@ -13,6 +13,8 @@
  *   bridge → adapter  ack {id}                              (agent_message stored)
  *   adapter → bridge  mirror_message {id, sessionId, role, text, ts}
  *                     (Telegram mirror, see modules/telegram-mirror/bridge.ts)
+ *   bridge → adapter  telegram_notify {id, chatId, title, preview, ts}
+ *   adapter → bridge  telegram_notify_ack {id}              (sent on Telegram)
  *   both ways         ping / pong (JSON), plus native WS ping frames
  *   adapter → bridge  choice_request {id, sessionId?, title, question, options: [{label, value}], kind?}
  *   bridge → adapter  choice_response {id, sessionId?, value}   (a button click)
@@ -50,6 +52,9 @@
  *    accepted it; if the host throws, no ack is sent and the bridge retries.
  *    Voice notes are the exception (acked first, as the protocol asks), so one
  *    still being processed when the host stops is not redelivered.
+ *  - A telegram_notify is acked only once Telegram has accepted it; on failure
+ *    there is no ack and the bridge retries. Sent ids are remembered, so a
+ *    retry after a lost ack is acked again without a second message.
  *  - deliver() throws while disconnected, which puts the outbound row on the
  *    host's delivery retry path instead of silently dropping it. agent_message
  *    ids derive from the host's deliveryId, so a retry is idempotent on the bridge.
@@ -63,7 +68,12 @@ import { DATA_DIR } from '../config.js';
 import { envValue } from '../env.js';
 import { log } from '../log.js';
 import type { ResponseOutcome } from '../response-registry.js';
-import { getMirrorInboundHandler, MIRROR_SESSION_ID, type MirrorMessage } from '../modules/telegram-mirror/bridge.js';
+import {
+  getMirrorInboundHandler,
+  getTelegramNotifyHandler,
+  MIRROR_SESSION_ID,
+  type MirrorMessage,
+} from '../modules/telegram-mirror/bridge.js';
 import type { ChannelAdapter, ChannelDefaults, ChannelSetup, OutboundMessage } from './adapter.js';
 import { registerChannelAdapter } from './channel-registry.js';
 import {
@@ -91,6 +101,9 @@ const SENDER_ID = 'nanodeck:gianluca';
 const MAX_FRAME_BYTES = 64 * 1024;
 const MAX_AGENT_TEXT = 32000;
 const MAX_USER_TEXT = 8000;
+const MAX_NOTIFY_ID = 200;
+const MAX_NOTIFY_TITLE = 200;
+const MAX_NOTIFY_PREVIEW = 140;
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
 /** Frame types the protocol reserves for phase 3; ignored for now. */
@@ -240,6 +253,10 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
     if (seen.size > SEEN_IDS_MAX) seen.delete(seen.values().next().value as string);
   };
 
+  /** telegram_notify ids being sent, and already sent (insertion-ordered, capped). */
+  const notifying = new Set<string>();
+  const notified = new Set<string>();
+
   /**
    * Cards sent with buttons, by question id (insertion-ordered, capped). Lost on
    * restart: a later click is then checked against the stored card instead.
@@ -371,6 +388,10 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
       case 'user_message':
         await handleUserMessage(frame);
         return;
+      case 'telegram_notify':
+        // Not awaited: a slow Telegram send must not hold up the chat frames behind it.
+        void handleTelegramNotify(frame);
+        return;
       case 'choice_response':
         await handleChoiceResponse(frame).catch((err) => log.error('Nanodeck: failed to handle a card click', { err }));
         return;
@@ -380,6 +401,39 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
         } else {
           log.debug('Nanodeck: ignoring unknown frame type', { type: typeof type === 'string' ? type : typeof type });
         }
+    }
+  }
+
+  async function handleTelegramNotify(frame: Record<string, unknown>): Promise<void> {
+    const { id, title, preview } = frame;
+    if (
+      typeof id !== 'string' ||
+      !id ||
+      id.length > MAX_NOTIFY_ID ||
+      typeof title !== 'string' ||
+      typeof preview !== 'string'
+    ) {
+      log.warn('Nanodeck: dropping invalid telegram_notify');
+      return;
+    }
+    if (notified.has(id)) {
+      sendOrKeep({ type: 'telegram_notify_ack', id });
+      return;
+    }
+    if (notifying.has(id)) return;
+    notifying.add(id);
+    try {
+      const notify = getTelegramNotifyHandler();
+      if (!notify) throw new Error('Telegram mirror module not loaded');
+      await notify({ id, title: title.slice(0, MAX_NOTIFY_TITLE), preview: preview.slice(0, MAX_NOTIFY_PREVIEW) });
+      notified.add(id);
+      if (notified.size > SEEN_IDS_MAX) notified.delete(notified.values().next().value as string);
+      sendOrKeep({ type: 'telegram_notify_ack', id });
+    } catch (err) {
+      // No ack: the bridge retries.
+      log.error('Nanodeck: telegram_notify not sent', { id, err });
+    } finally {
+      notifying.delete(id);
     }
   }
 

@@ -15,6 +15,14 @@
  *
  * In the other direction the bridge sends an ordinary `user_message` with
  * `sessionId: 'telegram-mirror'`.
+ *
+ * Notifications, bridge → adapter, to be posted to the same Telegram chat:
+ *
+ *   { type: 'telegram_notify', id: string, chatId: string, title: string,
+ *     preview: string /* max 140 characters *\/, ts: number }
+ *
+ * The adapter answers `{ type: 'telegram_notify_ack', id }` once Telegram has
+ * accepted the message. No ack means not sent: the bridge retries once.
  */
 import type { InboundEvent } from '../../channels/adapter.js';
 
@@ -47,4 +55,24 @@ export function setMirrorInboundHandler(handler: MirrorInboundHandler): void {
 
 export function getMirrorInboundHandler(): MirrorInboundHandler | null {
   return inboundHandler;
+}
+
+/** The part of a `telegram_notify` frame that ends up in the Telegram message. */
+export interface TelegramNotification {
+  id: string;
+  title: string;
+  preview: string;
+}
+
+/** Rejects when the message could not be sent. */
+export type TelegramNotifyHandler = (notification: TelegramNotification) => Promise<void>;
+
+let notifyHandler: TelegramNotifyHandler | null = null;
+
+export function setTelegramNotifyHandler(handler: TelegramNotifyHandler): void {
+  notifyHandler = handler;
+}
+
+export function getTelegramNotifyHandler(): TelegramNotifyHandler | null {
+  return notifyHandler;
 }
