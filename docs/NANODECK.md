@@ -21,10 +21,23 @@ exposes a WebSocket endpoint that NanoClaw **dials out to**; the adapter lives i
 (`docs/PROTOCOL.md` in the nanodeck repo).
 
 It is a single-user channel: one private chat (`platform_id` = `main`), every
-inbound message attributed to `nanodeck:gianluca`. Text and inbound voice notes
-are supported, as are [buttons and cards](#buttons-and-cards); `attachment`,
-`choice`, `card` and `voice` frame types, outbound files and reactions are
-ignored (debug log only).
+inbound message attributed to `nanodeck:gianluca`.
+
+## Channel features
+
+| Feature | In this fork |
+|---------|--------------|
+| Text chat | Yes |
+| [Parallel chats](#parallel-chats) | Yes, one agent session per chat with a `per-thread` wiring |
+| Inbound [voice notes](#voice-notes) | Yes |
+| [Telegram mirror](#telegram-mirror) | Yes, both ways, text only |
+| [Approval buttons, choice questions and cards](#buttons-and-cards) | Yes |
+| Push notifications | No: this fork has no code and no frame for them. Anything of the kind belongs to the Nanodeck side (not verified) |
+
+Not supported: the protocol's `attachment`, `choice`, `card` and `voice` frame
+types (debug log only), outbound files and reactions. Choice questions and cards
+do not use the `choice` and `card` frames: see
+[Buttons and cards](#buttons-and-cards).
 
 ## Configuration
 
@@ -88,7 +101,11 @@ the session history. The bridge expires its own copies.
 
 ## Buttons and cards
 
-Buttons use the same path as on Telegram (`chat-sdk-bridge.ts`): the host sends
+Two frames carry buttons: `choice_request` (the card, adapter → bridge) and
+`choice_response` (the click, bridge → adapter). There is no `card_response`
+frame, and `card` is one of the ignored frame types.
+
+The host side is the same as on Telegram (`chat-sdk-bridge.ts`): the host sends
 an `ask_question`, the click comes back through `onAction`, and the core
 response handlers authorize and apply it.
 
@@ -101,28 +118,75 @@ response handlers authorize and apply it.
  "kind": "approval"}
 ```
 
-- `id` is the host's question id, so a click still works after a host restart.
-  The same `id` can be sent again with new options (the "choose an agent" step
-  of a channel registration): the bridge must then replace the card.
+- `id` is the host's question id, so a click still works after a host restart
+  (gateway approvals excepted, see [Timeouts](#timeouts)). The same `id` can be
+  sent again with new options (the "choose an agent" step of a channel
+  registration): the bridge must then replace the card.
 - `sessionId` is **omitted** when the card belongs to no Nanodeck chat (for
   example an approval asked from Telegram or by a scheduled task), as for
   `agent_message`: the bridge picks the chat.
 - `kind: "approval"` marks host-built admin cards; agent questions have no
   `kind`. Approval cards can have more than two buttons ("Reject with reason…";
-  the next message typed in the chat is then taken as the reason).
+  the next message typed in Nanodeck within 5 minutes is then taken as the
+  reason, otherwise the request is rejected without one).
 - `question` can contain untrusted values (command arguments, sender names):
   the bridge should show approval text as plain text.
+- While the bridge is down the card is not queued by the adapter: the delivery
+  fails and follows the host's normal failure handling.
 
-**Click:** `{"type": "choice_response", "id": "…", "sessionId": "…", "value": "approve"}`.
-The adapter drops a `value` the card does not offer and passes the rest to the
-core as a click by `nanodeck:gianluca`. It sends no `ack`.
+### Clicks
 
-**After the click.** There is no frame to update a card: the bridge marks it
-answered itself. A click from someone who may not answer, or on a request that
-no longer exists, is answered with a short `agent_message`. Gateway approvals
-also send their outcome (approved, rejected, timed out) as an `agent_message`,
-where Telegram would edit the card. A gateway request that needs its own
-presentation (`displayFields`) is not shown, and so is not approved.
+```json
+{"type": "choice_response", "id": "…", "sessionId": "…", "value": "approve"}
+```
+
+The adapter calls `onAction(id, value, "nanodeck:gianluca", {instance:
+"nanodeck", platformId: "main", threadId, messageId})`. `threadId` is the
+frame's `sessionId`, or else the chat the card was sent to. `messageId` is the
+adapter's own id for the card, absent after a restart. `value` is the option's
+value itself (Telegram buttons carry the option's index, which its bridge turns
+back into the value). The adapter sends no `ack`.
+
+A frame without a string `id` and `value` is dropped. So is a `value` the card
+does not offer, checked against the adapter's memory of the card (last 500) or,
+failing that, the stored one.
+
+There is no frame to update a card: the bridge marks it answered itself. What
+the user is told depends on the outcome of the click:
+
+| Outcome | Reply in Nanodeck |
+|---------|-------------------|
+| `accepted` | None from the adapter |
+| `refused` (the clicker may not answer) | `agent_message`: "Only an approver can answer this." |
+| `closed` (the session that asked is gone, or similar) | `agent_message`: "No longer available" |
+| `ignored` (nothing was decided) | None |
+
+### Unknown ids
+
+A click whose `id` matches no pending request (never sent, already answered, or
+expired and removed) is still passed to `onAction`. No handler claims it: the
+host logs `Unclaimed response`, the outcome is `ignored`, and **nothing is sent
+back**. The bridge must not take silence as proof that the click had an effect.
+
+### Timeouts
+
+The adapter has no timer of its own; it depends on who asked.
+
+- **Agent questions.** `ask_user_question` waits 300 s unless the agent sets
+  `timeout`, then returns an error to the agent. Nothing is sent to Nanodeck, so
+  the buttons stay. A later click is still accepted by the host and wakes the
+  session, but the waiting tool call is over and the answer does not reach the
+  agent.
+- **Gateway approvals** expire after 120 s, or at the deadline the gateway
+  provides (at most 1 hour). The outcome (approved, rejected, timed out)
+  arrives as an
+  `agent_message`, where Telegram would edit the card. A click after that is an
+  unknown id. A host restart can also close them, with the same kind of message.
+- **Other admin approvals** (for example `install_packages`) have no timeout on
+  the buttons. Only the reason window of "Reject with reason…" expires.
+
+A gateway request that needs its own presentation (`displayFields`) is not
+shown on Nanodeck, and so is not approved.
 
 **Cards without buttons** (`send_card`, or a question with no options) are sent
 as an `agent_message`: title, description, content, and link actions as
@@ -287,12 +351,12 @@ bash setup/lib/restart.sh
 
 ## Current status
 
-As of 2026-12-23:
+As of 2026-12-24:
 
-- Implemented: text chat, one session per chat, inbound voice notes, Telegram
-  mirror, buttons and approval cards.
-- Not implemented: `attachment`, `choice`, `card` and `voice` frames, outbound
-  files, `status` frames, a limit on parallel sessions.
+- Implemented: text chat, parallel chats (one session per chat), inbound voice
+  notes, Telegram mirror, approval buttons, choice questions and cards.
+- Not implemented: push notifications, `attachment`, `choice`, `card` and
+  `voice` frames, outbound files, `status` frames, a limit on parallel sessions.
 - The Telegram channel adapter is not part of this repository. The mirror needs
   it installed on the host (`/add-telegram`). That install edits tracked files,
   which can make `git pull` stop on local changes: check `git status` first.
