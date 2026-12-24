@@ -28,6 +28,7 @@ import {
 import { getSessionsByAgentGroup } from '../../db/sessions.js';
 import { deliverSessionMessages, setDeliveryAdapter } from '../../delivery.js';
 import { inboundDbPath, outboundDbPath } from '../../mailbox/sqlite/paths.js';
+import { log } from '../../log.js';
 import { routeInbound } from '../../router.js';
 import './index.js';
 
@@ -51,6 +52,8 @@ const CHAT = 'telegram:123';
 const now = () => new Date().toISOString();
 
 const telegramSent: Array<{ platformId: string; text: string }> = [];
+/** Runs before the fake Telegram accepts a message: throw to fail the send, or return a promise to stall it. */
+let beforeSend: () => void | Promise<void> = () => {};
 registerChannelAdapter('telegram', {
   factory: (): ChannelAdapter => ({
     name: 'telegram',
@@ -60,6 +63,7 @@ registerChannelAdapter('telegram', {
     async teardown() {},
     isConnected: () => true,
     async deliver(platformId: string, _threadId: string | null, message: OutboundMessage) {
+      await beforeSend();
       telegramSent.push({ platformId, text: (message.content as { text: string }).text });
       return 'tg-1';
     },
@@ -87,6 +91,7 @@ beforeEach(async () => {
   fs.rmSync(TEST_DIR, { recursive: true, force: true });
   fs.mkdirSync(TEST_DIR, { recursive: true });
   telegramSent.length = 0;
+  beforeSend = () => {};
   frames = [];
   routed = [];
   socket = null;
@@ -272,5 +277,82 @@ describe('telegram mirror: Nanodeck → Telegram', () => {
     await agentReplies('out-1', { text: 'eccomi' });
     await until(() => mirrored().length === 1);
     expect(mirrored()[0]).toMatchObject({ role: 'agent', text: 'eccomi' });
+  });
+});
+
+describe('telegram notify: Nanodeck → Telegram', () => {
+  const notify = (id: string, extra: object = {}) =>
+    socket!.send(
+      JSON.stringify({
+        type: 'telegram_notify',
+        id,
+        chatId: 'c1',
+        title: 'Spesa',
+        preview: 'Ho finito la lista',
+        ts: Date.now(),
+        ...extra,
+      }),
+    );
+  const acks = () => frames.filter((f) => f.type === 'telegram_notify_ack');
+
+  it('sends title and preview to the private chat, then acks with the same id', async () => {
+    notify('n:1');
+    await until(() => acks().length === 1);
+    expect(telegramSent).toEqual([{ platformId: CHAT, text: '[Nanodeck] Spesa\nHo finito la lista' }]);
+    expect(acks()[0]).toEqual({ type: 'telegram_notify_ack', id: 'n:1' });
+    await settle();
+    // A notification is not conversation: nothing is routed to the agent or mirrored back.
+    expect(await getSessionsByAgentGroup('ag-1')).toEqual([]);
+    expect(mirrored()).toEqual([]);
+  });
+
+  it('acks a repeated id again without a second message', async () => {
+    notify('n2');
+    await until(() => acks().length === 1);
+    notify('n2');
+    await until(() => acks().length === 2);
+    expect(telegramSent).toHaveLength(1);
+  });
+
+  it('does not ack a failed send, logs it, and sends on the retry', async () => {
+    const error = vi.spyOn(log, 'error');
+    beforeSend = () => {
+      throw new Error('telegram down');
+    };
+    notify('n3');
+    await until(() => error.mock.calls.length === 1);
+    await settle();
+    expect(acks()).toEqual([]);
+    expect(error.mock.calls[0]).toEqual(['Nanodeck: telegram_notify not sent', expect.objectContaining({ id: 'n3' })]);
+
+    beforeSend = () => {};
+    notify('n3');
+    await until(() => acks().length === 1);
+    expect(telegramSent).toHaveLength(1);
+    error.mockRestore();
+  });
+
+  it('does not hold up other frames while Telegram is slow, and sends once', async () => {
+    let release!: () => void;
+    const stalled = new Promise<void>((r) => (release = r));
+    beforeSend = () => stalled;
+    notify('n4');
+    notify('n4');
+    socket!.send(JSON.stringify({ type: 'ping' }));
+    await until(() => frames.some((f) => f.type === 'pong'));
+    expect(acks()).toEqual([]);
+    release();
+    await until(() => acks().length === 1);
+    await settle();
+    expect(telegramSent).toHaveLength(1);
+    expect(acks()).toHaveLength(1);
+  });
+
+  it('ignores an invalid frame', async () => {
+    notify('');
+    notify('n5', { title: 7 });
+    await settle();
+    expect(telegramSent).toEqual([]);
+    expect(acks()).toEqual([]);
   });
 });

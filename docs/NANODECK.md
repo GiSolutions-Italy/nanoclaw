@@ -32,7 +32,7 @@ inbound message attributed to `nanodeck:gianluca`.
 | Inbound [voice notes](#voice-notes) | Yes |
 | [Telegram mirror](#telegram-mirror) | Yes, both ways, text only |
 | [Approval buttons, choice questions and cards](#buttons-and-cards) | Yes |
-| Push notifications | No: this fork has no code and no frame for them. Anything of the kind belongs to the Nanodeck side (not verified) |
+| [Telegram notifications](#telegram-notifications) | Yes, on request of the bridge (`telegram_notify`). No browser push: that belongs to the Nanodeck side (not verified) |
 
 Not supported: the protocol's `attachment`, `choice`, `card` and `voice` frame
 types (debug log only), outbound files and reactions. Choice questions and cards
@@ -304,6 +304,35 @@ echo fails, the message is left un-acked and the bridge redelivers it.
   `[voice: …]` text; the audio goes to the agent, not to the Telegram chat.
 - With Nanodeck disabled the module does nothing.
 
+## Telegram notifications
+
+The bridge can ask for a Telegram message about a Nanodeck chat:
+
+```json
+{"type": "telegram_notify", "id": "…", "chatId": "…", "title": "<chat title>", "preview": "…", "ts": 1766570000000}
+```
+
+The `telegram-mirror` module posts it, through the Telegram channel, to the same
+chat the mirror uses:
+
+```
+[Nanodeck] <title>
+<preview>
+```
+
+Then the adapter answers `{"type": "telegram_notify_ack", "id": "…"}` with the
+same `id`.
+
+- **No ack means not sent** (Telegram not installed or refusing the message, no
+  wired DM): the error is logged and the retry, once, is up to the bridge.
+- `id`, `title` and `preview` are required strings, `id` non-empty and at most
+  200 characters; an invalid frame is logged and not acked. `preview` is cut at
+  140 characters, `title` at 200. `chatId` and `ts` are not used.
+- A repeated `id` that was already sent is acked again, not sent again (last
+  2000 ids, in memory: a retry after a host restart can duplicate).
+- The notification reaches neither the agent nor the mirror, so a reply to it on
+  Telegram is an ordinary message: the agent does not know what it refers to.
+
 ## Protocol frames
 
 JSON text frames over the WebSocket (bridge↔adapter protocol v1). `mirror_message`
@@ -321,6 +350,8 @@ is defined in `src/modules/telegram-mirror/bridge.ts`.
 | adapter → bridge | `choice_request {id, sessionId?, title, question, options: [{label, value}], kind?}` | Card with buttons; `kind` is `approval` or absent |
 | bridge → adapter | `choice_response {id, sessionId?, value}` | Button click |
 | adapter → bridge | `mirror_message {id, sessionId: "telegram-mirror", role, text, ts}` | Telegram chat line; `ts` in milliseconds |
+| bridge → adapter | `telegram_notify {id, chatId, title, preview, ts}` | Post a notification on Telegram |
+| adapter → bridge | `telegram_notify_ack {id}` | Notification sent |
 | both | `ping` / `pong` | Heartbeat, in addition to native WebSocket pings |
 | bridge → adapter | `error {code, message, id?}` | Logged; the socket stays open |
 
@@ -354,8 +385,8 @@ bash setup/lib/restart.sh
 As of 2026-12-24:
 
 - Implemented: text chat, parallel chats (one session per chat), inbound voice
-  notes, Telegram mirror, approval buttons, choice questions and cards.
-- Not implemented: push notifications, `attachment`, `choice`, `card` and
+  notes, Telegram mirror and notifications, approval buttons, choice questions and cards.
+- Not implemented: browser push notifications, `attachment`, `choice`, `card` and
   `voice` frames, outbound files, `status` frames, a limit on parallel sessions.
 - The Telegram channel adapter is not part of this repository. The mirror needs
   it installed on the host (`/add-telegram`). That install edits tracked files,

@@ -8,6 +8,9 @@
  *    echoed to the chat as `[Nanodeck] …` and routed as a Telegram inbound, so
  *    the agent answers in Telegram and the reply is mirrored back.
  *
+ * The same chat receives the bridge's `telegram_notify` frames. Those are not
+ * conversation: they reach neither the agent nor the mirror.
+ *
  * Only one chat is mirrored: the wired Telegram DM (the owner's, if several).
  * Groups and other people's DMs never reach Nanodeck.
  *
@@ -30,7 +33,13 @@ import type { OutboundMessage } from '../../mailbox/index.js';
 import { registerEngagementGate, type EngagementGateInput } from '../../router.js';
 import type { MessagingGroup, Session } from '../../types.js';
 import { getUser } from '../permissions/db/users.js';
-import { setMirrorInboundHandler, type MirrorInboundHandler, type MirrorMessage } from './bridge.js';
+import {
+  setMirrorInboundHandler,
+  setTelegramNotifyHandler,
+  type MirrorInboundHandler,
+  type MirrorMessage,
+  type TelegramNotifyHandler,
+} from './bridge.js';
 
 const CHANNEL = 'telegram';
 /** Marks inbound messages that came from Nanodeck, so they are not mirrored back to it. */
@@ -125,21 +134,26 @@ registerPostDeliveryHook((msg, session) => {
 // The Nanodeck socket can deliver before the host has set its delivery adapter.
 const deliveryReady = new Promise<ChannelDeliveryAdapter>((resolve) => onDeliveryAdapterReady(resolve));
 
-/** Throws when the message could not be handed over: the channel then leaves it un-acked. */
-const fromNanodeck: MirrorInboundHandler = async ({ id, timestamp, content }, route) => {
-  const chat = await mirrorChat();
-  if (!chat) throw new Error('No wired Telegram DM to mirror into');
+/** Post to the mirrored chat through the Telegram channel. Throws when it cannot be sent. */
+async function postToChat(chat: MessagingGroup, text: string, deliveryId: string): Promise<void> {
   const delivery = getDeliveryAdapter() ?? (await deliveryReady);
   await delivery.deliver(
     chat.channel_type,
     chat.platform_id,
     null,
     'chat',
-    JSON.stringify({ text: `${PREFIX} ${content.text}` }),
+    JSON.stringify({ text }),
     undefined,
     chat.instance,
-    `nanodeck-mirror:${id}`,
+    deliveryId,
   );
+}
+
+/** Throws when the message could not be handed over: the channel then leaves it un-acked. */
+const fromNanodeck: MirrorInboundHandler = async ({ id, timestamp, content }, route) => {
+  const chat = await mirrorChat();
+  if (!chat) throw new Error('No wired Telegram DM to mirror into');
+  await postToChat(chat, `${PREFIX} ${content.text}`, `nanodeck-mirror:${id}`);
   // In a DM the chat address is also the user's id (`telegram:<id>`).
   const user = await getUser(chat.platform_id);
   await route({
@@ -158,4 +172,11 @@ const fromNanodeck: MirrorInboundHandler = async ({ id, timestamp, content }, ro
   });
 };
 
+const notify: TelegramNotifyHandler = async ({ id, title, preview }) => {
+  const chat = await mirrorChat();
+  if (!chat) throw new Error('No wired Telegram DM to notify');
+  await postToChat(chat, [PREFIX, title].join(' ').trim() + (preview ? `\n${preview}` : ''), `nanodeck-notify:${id}`);
+};
+
 setMirrorInboundHandler(fromNanodeck);
+setTelegramNotifyHandler(notify);
