@@ -26,6 +26,8 @@ let gets: Array<{ path: string; auth?: string; framesBefore: number }>;
 let stored: Record<string, Buffer | number>;
 /** Status of the next uploads; 201 accepts them. */
 let uploadStatus: number;
+/** Chats the fake bridge answers 404 to. */
+let goneChats: string[];
 let adapter: ReturnType<typeof createNanodeckAdapter>;
 
 const until = async (cond: () => boolean, ms = 3000) => {
@@ -45,6 +47,7 @@ beforeEach(async () => {
   gets = [];
   stored = {};
   uploadStatus = 201;
+  goneChats = [];
   socket = null;
   const serve = async (req: IncomingMessage, res: ServerResponse) => {
     const url = new URL(req.url!, 'http://bridge');
@@ -57,6 +60,7 @@ beforeEach(async () => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
     uploads.push({ sessionId: url.searchParams.get('sessionId'), headers: req.headers, body: Buffer.concat(chunks) });
+    if (goneChats.includes(url.searchParams.get('sessionId')!)) return void res.writeHead(404).end('{"error":"x"}');
     if (uploadStatus !== 201) return void res.writeHead(uploadStatus).end('{"error":"x"}');
     res.writeHead(201).end(JSON.stringify({ id: `att-${uploads.length}` }));
   };
@@ -219,15 +223,58 @@ describe('nanodeck attachments: sending', () => {
     expect(sent('agent_message')[0]).not.toHaveProperty('attachments');
   });
 
-  it('names what cannot be uploaded at all: type, unreadable file, no chat', async () => {
+  it('names what cannot be uploaded at all: type, unreadable file', async () => {
     await deliver({ text: 'x', files: ['a.zip', 'sparito.png'] }, [file('a.zip')]);
-    await deliver({ files: ['a.png'] }, [file('a.png')], null);
-    await until(() => sent('agent_message').length === 2);
+    await until(() => sent('agent_message').length === 1);
     expect(uploads).toEqual([]);
     expect(sent('agent_message')[0].text).toBe(
       'x\n\n⚠️ File non allegato: a.zip (formato non supportato)\n⚠️ File non allegato: sparito.png (file non leggibile)',
     );
-    expect(sent('agent_message')[1].text).toBe('⚠️ File non allegato: a.png (nessuna chat di destinazione)');
+  });
+
+  // Scheduled tasks, and conversations on other channels, send with no thread.
+  it.each([null, 'system:tasks:t1'])('attaches a file sent with thread %s to the latest chat', async (threadId) => {
+    userMessage('m1', { text: 'ciao' });
+    await until(() => inbound.length === 1);
+    await deliver({ text: 'Ecco', files: ['a.png'] }, [file('a.png')], threadId);
+    await until(() => sent('agent_message').length === 1);
+    expect(uploads.map((u) => u.sessionId)).toEqual(['chat1']);
+    expect(sent('agent_message')[0]).toMatchObject({
+      text: 'Ecco',
+      sessionId: 'chat1',
+      attachments: [{ id: 'att-1' }],
+    });
+  });
+
+  it('moves on from a deleted chat, and keeps every file and message in the one that took them', async () => {
+    userMessage('m1', { text: 'ciao', sessionId: 'older' });
+    userMessage('m2', { text: 'ciao', sessionId: 'deleted' });
+    await until(() => inbound.length === 2);
+    goneChats = ['deleted'];
+    await deliver({ files: ['a.png', 'b.png'] }, [file('a.png'), file('b.png')], null);
+    await until(() => sent('agent_message').length === 1);
+    expect(uploads.map((u) => u.sessionId)).toEqual(['deleted', 'older', 'older']);
+    expect(sent('agent_message')[0]).toMatchObject({
+      sessionId: 'older',
+      attachments: [{ id: 'att-2' }, { id: 'att-3' }],
+    });
+  });
+
+  it('falls back to the mirror chat when no other chat is known', async () => {
+    await deliver({ files: ['a.png'] }, [file('a.png')], null);
+    await until(() => sent('agent_message').length === 1);
+    expect(sent('agent_message')[0]).toMatchObject({ sessionId: 'telegram-mirror', attachments: [{ id: 'att-1' }] });
+  });
+
+  it('does not move a reply out of its own chat', async () => {
+    goneChats = ['chat1'];
+    await deliver({ text: 'Ecco', files: ['a.png'] }, [file('a.png')]);
+    await until(() => sent('agent_message').length === 1);
+    expect(uploads.map((u) => u.sessionId)).toEqual(['chat1']);
+    expect(sent('agent_message')[0]).toMatchObject({
+      text: 'Ecco\n\n⚠️ File non allegato: a.png (caricamento non riuscito)',
+      sessionId: 'chat1',
+    });
   });
 
   it('uploads mirrored files to the mirror chat, keeping the order of the lines', async () => {

@@ -36,7 +36,7 @@ inbound message attributed to `nanodeck:gianluca`.
 | [Telegram notifications](#telegram-notifications) | Yes, on request of the bridge (`telegram_notify`). No browser push: that belongs to the Nanodeck side (not verified) |
 
 Not supported: the protocol's `attachment`, `choice`, `card` and `voice` frame
-types (debug log only), outbound files and reactions. Choice questions and cards
+types (debug log only) and reactions. Choice questions and cards
 do not use the `choice` and `card` frames: see
 [Buttons and cards](#buttons-and-cards).
 
@@ -123,9 +123,11 @@ response handlers authorize and apply it.
   (gateway approvals excepted, see [Timeouts](#timeouts)). The same `id` can be
   sent again with new options (the "choose an agent" step of a channel
   registration): the bridge must then replace the card.
-- `sessionId` is **omitted** when the card belongs to no Nanodeck chat (for
-  example an approval asked from Telegram or by a scheduled task), as for
-  `agent_message`: the bridge picks the chat.
+- `sessionId` is **omitted** on an agent question that belongs to no Nanodeck
+  chat. The bridge refuses such a request (`unknown_session`), so it is not shown.
+- An approval card that belongs to no Nanodeck chat (asked from Telegram or by a
+  scheduled task, say) is placed by the adapter: see
+  [Approval cards without a chat](#approval-cards-without-a-chat).
 - `kind: "approval"` marks host-built admin cards; agent questions have no
   `kind`. Approval cards can have more than two buttons ("Reject with reason…";
   the next message typed in Nanodeck within 5 minutes is then taken as the
@@ -134,6 +136,19 @@ response handlers authorize and apply it.
   the bridge should show approval text as plain text.
 - While the bridge is down the card is not queued by the adapter: the delivery
   fails and follows the host's normal failure handling.
+
+### Approval cards without a chat
+
+The bridge requires an existing chat, and the protocol has no frame to create
+one. The adapter therefore tries, in order:
+
+1. the Nanodeck chats heard from since start (latest first), then those of
+   stored sessions (at most 5 in all);
+2. the next one each time the bridge answers `unknown_session` (deleted chat);
+3. the `telegram-mirror` chat, sending a short `mirror_message` first so that
+   the bridge creates it. Nothing is posted to Telegram.
+
+A brand-new ordinary chat per card would need a new bridge frame.
 
 ### Clicks
 
@@ -380,8 +395,14 @@ session inbox; the agent sees `/workspace/inbox/<message>/<file>`. With
 `POST /attachments?sessionId=<chat>`, then referenced by id in `agent_message`,
 or in `mirror_message` for replies in the Telegram chat.
 
+- The bridge ties every file to a chat. A message with files that names none
+  (scheduled task, or sent from a conversation on another channel) goes to the
+  latest Nanodeck chat known, then to older ones if the bridge has deleted it,
+  and last to the `telegram-mirror` chat (same order as
+  [approval cards](#approval-cards-without-a-chat)). A reply that does name a
+  chat is never moved to another one.
 - A file that is not attached (type not accepted by the bridge, too large, upload
-  failed, unreadable, no chat) is named in the text: `⚠️ File non allegato: …`.
+  failed, unreadable) is named in the text: `⚠️ File non allegato: …`.
   It is not retried.
 - More than 5 files are spread over several messages.
 - Files the user sends **from Telegram** are not mirrored.
