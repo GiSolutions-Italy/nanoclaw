@@ -7,12 +7,14 @@
  *
  *   bridge → adapter  user_message {id, timestamp, text, sessionId?}   (at-least-once)
  *                     voice notes add {kind: 'voice', duration_ms, mime, audio_path}
+ *                     files add {attachments: [{id, name, mime, size, path}], text_is_placeholder?}
  *   adapter → bridge  transcript {id, text} | transcript_error {id, error}
  *   adapter → bridge  ack {id}                              (message taken in charge)
- *   adapter → bridge  agent_message {id, timestamp, text, sessionId?}
+ *   adapter → bridge  agent_message {id, timestamp, text, sessionId?, attachments?: [{id}]}
  *   bridge → adapter  ack {id}                              (agent_message stored)
  *   adapter → bridge  mirror_message {id, sessionId, role, text, ts}
- *                     (Telegram mirror, see modules/telegram-mirror/bridge.ts)
+ *                     (Telegram mirror, see modules/telegram-mirror/bridge.ts;
+ *                     carries attachments like agent_message)
  *   bridge → adapter  telegram_notify {id, chatId, title, preview, ts}
  *   adapter → bridge  telegram_notify_ack {id}              (sent on Telegram)
  *   both ways         ping / pong (JSON), plus native WS ping frames
@@ -36,8 +38,13 @@
  * Voice notes are acked on arrival, then downloaded, transcribed and passed on as
  * `[voice: <transcript>]` with the audio as an inbox attachment (see
  * nanodeck-voice.ts). `attachment`, `choice`, `card` and `voice` frame types
- * (phase 3) and agent output with neither text nor a card are ignored with a
+ * (reserved) and agent output with no text, card or file are ignored with a
  * debug log.
+ *
+ * Attached files (see nanodeck-attachments.ts) are downloaded before the message
+ * is passed on and acked; a failed download leaves it un-acked. The agent's
+ * files are uploaded to the chat first and referenced by id; one that cannot be
+ * uploaded is named in the text instead.
  *
  * Buttons work as on the Chat SDK channels (Telegram): an ask_question, approval
  * cards included, goes out as `choice_request` (see nanodeck-cards.ts) and the
@@ -86,6 +93,7 @@ import {
   voiceFileName,
   voiceMime,
 } from './nanodeck-voice.js';
+import { downloadAttachments, MAX_ATTACHMENTS, uploadAttachments } from './nanodeck-attachments.js';
 import { cardText, choiceCard, type ChoiceCard } from './nanodeck-cards.js';
 import { resolveQuestionRender } from './question-render-registry.js';
 
@@ -150,6 +158,8 @@ export interface NanodeckOptions {
   /** Script run as `node <script> <audio file>` for voice notes. */
   transcribeScript?: string;
   downloadTimeoutMs?: number;
+  /** The bridge gives an upload 10 seconds. */
+  uploadTimeoutMs?: number;
   transcribeTimeoutMs?: number;
   /** Days to keep voice audio in session inboxes; 0 keeps it forever. */
   voiceRetentionDays?: number;
@@ -208,8 +218,8 @@ function chunkText(text: string, max: number): string[] {
 }
 
 export interface NanodeckAdapter extends ChannelAdapter {
-  /** Copy a Telegram chat line to Nanodeck. False when the link is down. */
-  sendMirror(message: MirrorMessage): boolean;
+  /** Copy a Telegram chat line, files included, to Nanodeck. False when the link is down. */
+  sendMirror(message: MirrorMessage): Promise<boolean>;
 }
 
 export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
@@ -220,6 +230,7 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
   const transcribeScript = opts.transcribeScript ?? DEFAULT_TRANSCRIBE_SCRIPT;
   const downloadTimeoutMs = opts.downloadTimeoutMs ?? 30_000;
   const transcribeTimeoutMs = opts.transcribeTimeoutMs ?? 120_000;
+  const uploadTimeoutMs = opts.uploadTimeoutMs ?? 15_000;
   const retentionDays = opts.voiceRetentionDays ?? DEFAULT_RETENTION_DAYS;
   const sessionsDir = opts.sessionsDir ?? path.join(DATA_DIR, 'v2-sessions');
   // Host only: the URL may embed credentials, the token never leaves the header.
@@ -244,6 +255,8 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
   /** Transcript frames waiting for the link to come back. */
   const unsent: Record<string, unknown>[] = [];
   let abort = new AbortController();
+  /** Mirror lines go out in the order they happened, even while one is uploading. */
+  let mirrorQueue: Promise<unknown> = Promise.resolve();
   let sweepTimer: NodeJS.Timeout | null = null;
 
   /** Ids already handed to the host (insertion-ordered, capped). */
@@ -495,12 +508,15 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
   async function handleUserMessage(frame: Record<string, unknown>): Promise<void> {
     const { id, text, sessionId, kind } = frame;
     const isVoice = kind === 'voice';
-    if (typeof id !== 'string' || !ID_RE.test(id) || (!isVoice && (typeof text !== 'string' || text.length === 0))) {
+    const files = !isVoice && Array.isArray(frame.attachments) && frame.attachments.length ? frame.attachments : null;
+    // With files only, `text` just lists their names for adapters that ignore attachments.
+    const body = !isVoice && !(files && frame.text_is_placeholder === true) && typeof text === 'string' ? text : '';
+    if (typeof id !== 'string' || !ID_RE.test(id) || (!isVoice && !files && !body)) {
       log.debug('Nanodeck: dropping invalid user_message');
       return;
     }
-    if (!isVoice && (text as string).length > MAX_USER_TEXT) {
-      log.warn('Nanodeck: dropping oversized user_message', { id, length: (text as string).length });
+    if (body.length > MAX_USER_TEXT) {
+      log.warn('Nanodeck: dropping oversized user_message', { id, length: body.length });
       return;
     }
     if (seen.has(id)) {
@@ -527,21 +543,37 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
       return;
     }
 
+    const { signal } = abort;
     const forward = async () => {
       try {
-        await forwardToHost(id, threadId, timestamp, { text });
+        const content = files ? await withAttachments(body, files, signal) : { text: body };
+        await forwardToHost(id, threadId, timestamp, content);
       } catch (err) {
         // Not acked, not remembered: the bridge keeps it queued and resends on reconnect.
-        log.error('Nanodeck: host rejected inbound message; leaving it un-acked', { id, err });
+        log.error('Nanodeck: inbound message not delivered; leaving it un-acked', { id, err });
         return;
       }
       remember(id);
       sendFrame({ type: 'ack', id });
     };
-    // Mirrored messages wait on Telegram, so they queue apart from the frame loop.
-    if (threadId !== MIRROR_SESSION_ID && !chats.has(threadId ?? '')) return forward();
+    // Downloads and mirrored messages (which wait on Telegram) queue apart from the frame loop.
+    if (!files && threadId !== MIRROR_SESSION_ID && !chats.has(threadId ?? '')) return forward();
     queued.add(id);
     inChatOrder(threadId, () => forward().finally(() => queued.delete(id)));
+  }
+
+  async function withAttachments(text: string, refs: unknown[], signal: AbortSignal): Promise<Record<string, unknown>> {
+    const { attachments, missing } = await downloadAttachments(refs, {
+      wsUrl: opts.url,
+      token: opts.token,
+      timeoutMs: downloadTimeoutMs,
+      signal,
+    });
+    const notes = missing.map((name) => `[attachment not available: ${name}]`);
+    return {
+      text: [text, ...notes].filter(Boolean).join('\n'),
+      ...(attachments.length && { attachments }),
+    };
   }
 
   async function forwardToHost(
@@ -632,6 +664,39 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
     return ws !== null && ws.readyState === WebSocket.OPEN;
   }
 
+  const uploadAccess = () => ({ wsUrl: opts.url, token: opts.token, timeoutMs: uploadTimeoutMs, signal: abort.signal });
+
+  /**
+   * The frames of one reply: its text split to the protocol cap, the uploaded
+   * ids on the last part, and any ids over the per-message limit on extra ones.
+   */
+  function replyParts(text: string, ids: string[]): Array<{ text: string; attachments?: Array<{ id: string }> }> {
+    const parts: Array<{ text: string; attachments?: Array<{ id: string }> }> = chunkText(text, MAX_AGENT_TEXT).map(
+      (chunk) => ({ text: chunk }),
+    );
+    for (let i = 0; i < ids.length; i += MAX_ATTACHMENTS) {
+      const attachments = ids.slice(i, i + MAX_ATTACHMENTS).map((id) => ({ id }));
+      if (i === 0 && parts.length) parts[parts.length - 1].attachments = attachments;
+      else parts.push({ text: '', attachments });
+    }
+    return parts;
+  }
+
+  async function mirrorNow({ id, role, text, ts, files, declaredFiles }: MirrorMessage): Promise<boolean> {
+    if (!isConnected()) return false;
+    const { ids, note } = await uploadAttachments(files ?? [], declaredFiles, MIRROR_SESSION_ID, uploadAccess());
+    return replyParts([text, note].filter(Boolean).join('\n\n'), ids).every((part, i) =>
+      sendFrame({
+        type: 'mirror_message',
+        id: i === 0 ? id : `${id}-${i}`,
+        sessionId: MIRROR_SESSION_ID,
+        role,
+        ts,
+        ...part,
+      }),
+    );
+  }
+
   return {
     name: 'nanodeck',
     channelType: 'nanodeck',
@@ -689,17 +754,10 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
       return PLATFORM_ID;
     },
 
-    sendMirror({ id, role, text, ts }: MirrorMessage): boolean {
-      return chunkText(text, MAX_AGENT_TEXT).every((chunk, i) =>
-        sendFrame({
-          type: 'mirror_message',
-          id: i === 0 ? id : `${id}-${i}`,
-          sessionId: MIRROR_SESSION_ID,
-          role,
-          text: chunk,
-          ts,
-        }),
-      );
+    sendMirror(message: MirrorMessage): Promise<boolean> {
+      const sent = mirrorQueue.then(() => mirrorNow(message));
+      mirrorQueue = sent.catch(() => undefined);
+      return sent;
     },
 
     async deliver(platformId, threadId, message: OutboundMessage): Promise<string | undefined> {
@@ -709,12 +767,12 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
       // Same rule as the Chat SDK bridge: a request that needs its own presentation is never shown without it.
       if (card && content?.requirePresentation) throw new Error('Approval presentation adapter is unavailable');
       const text = card ? '' : extractText(message);
-      if (!card && (text === null || text.trim() === '')) {
+      const files = card ? [] : (message.files ?? []);
+      const declared = !card && content && typeof content === 'object' ? content.files : undefined;
+      const hasFiles = files.length > 0 || (Array.isArray(declared) && declared.length > 0);
+      if (!card && !hasFiles && (text === null || text.trim() === '')) {
         log.debug('Nanodeck: nothing to send', { kind: message.kind });
         return undefined;
-      }
-      if (message.files?.length) {
-        log.debug('Nanodeck: dropping file attachments (not supported yet)', { count: message.files.length });
       }
       if (!isConnected()) {
         // Throw so the host retries the delivery instead of marking it delivered.
@@ -724,17 +782,19 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
       // Stable per delivery: a retried delivery reuses the ids and the bridge de-duplicates.
       const base = (message.deliveryId ?? randomUUID()).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 54) || randomUUID();
       if (card) return sendChoice(threadId, card, base);
-      const chunks = chunkText(text as string, MAX_AGENT_TEXT);
       // Non-bridge thread ids (e.g. the host's `system:` namespace) are not chat ids.
-      const session = threadId !== null && ID_RE.test(threadId) ? { sessionId: threadId } : {};
+      const sessionId = threadId !== null && ID_RE.test(threadId) ? threadId : null;
+      const session = sessionId !== null ? { sessionId } : {};
+      const { ids, note } = await uploadAttachments(files, declared, sessionId, uploadAccess());
+      const parts = replyParts([text?.trim() ? text : '', note].filter(Boolean).join('\n\n'), ids);
       let firstId: string | undefined;
-      for (const [i, chunk] of chunks.entries()) {
+      for (const [i, part] of parts.entries()) {
         const id = `a-${base}${i === 0 ? '' : `-${i}`}`;
         const ok = sendFrame({
           type: 'agent_message',
           id,
           timestamp: new Date().toISOString(),
-          text: chunk,
+          ...part,
           ...session,
         });
         if (!ok) throw new Error('Nanodeck bridge connection lost while sending');

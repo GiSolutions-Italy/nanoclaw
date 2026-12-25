@@ -4,6 +4,7 @@
  */
 import Database from 'better-sqlite3';
 import fs from 'fs';
+import { createServer, type Server } from 'http';
 import type { AddressInfo } from 'net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocketServer, type WebSocket as ServerSocket } from 'ws';
@@ -29,6 +30,7 @@ import { getSessionsByAgentGroup } from '../../db/sessions.js';
 import { deliverSessionMessages, setDeliveryAdapter } from '../../delivery.js';
 import { inboundDbPath, outboundDbPath } from '../../mailbox/sqlite/paths.js';
 import { log } from '../../log.js';
+import { sessionDir } from '../../session-manager.js';
 import { routeInbound } from '../../router.js';
 import './index.js';
 
@@ -71,6 +73,9 @@ registerChannelAdapter('telegram', {
 });
 
 let wss: WebSocketServer;
+/** The bridge's adapter port: the WebSocket plus the attachment routes. */
+let server: Server;
+let uploads: string[];
 let socket: ServerSocket | null;
 let frames: Array<Record<string, unknown>>;
 let routed: Promise<void>[];
@@ -95,13 +100,19 @@ beforeEach(async () => {
   frames = [];
   routed = [];
   socket = null;
-  wss = new WebSocketServer({ host: '127.0.0.1', port: 0 });
-  await new Promise<void>((r) => wss.once('listening', () => r()));
+  uploads = [];
+  server = createServer((req, res) => {
+    if (req.method === 'GET') return void res.writeHead(200).end('img');
+    uploads.push(req.url!);
+    req.resume().on('end', () => res.writeHead(201).end('{"id":"att-1"}'));
+  });
+  wss = new WebSocketServer({ server });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
   wss.on('connection', (sock) => {
     socket = sock;
     sock.on('message', (d) => frames.push(JSON.parse(d.toString())));
   });
-  env.NANODECK_ADAPTER_URL = `ws://127.0.0.1:${(wss.address() as AddressInfo).port}/ws/adapter`;
+  env.NANODECK_ADAPTER_URL = `ws://127.0.0.1:${(server.address() as AddressInfo).port}/ws/adapter`;
   env.NANODECK_ADAPTER_TOKEN = 't';
 
   await runMigrations(await initTestDb());
@@ -149,7 +160,9 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await teardownChannelAdapters();
-  await new Promise<void>((r) => wss.close(() => r()));
+  wss.close();
+  server.closeAllConnections();
+  await new Promise<void>((r) => server.close(() => r()));
   await closeDb();
   fs.rmSync(TEST_DIR, { recursive: true, force: true });
 });
@@ -241,6 +254,17 @@ describe('telegram mirror: Telegram → Nanodeck', () => {
     expect(mirrored()[0]).toMatchObject({ role: 'agent', text: 'risposta', sessionId: 'telegram-mirror' });
   });
 
+  it('uploads the files of an agent reply and references them in the mirror', async () => {
+    await fromTelegram('nd-seed', 'seed');
+    const outbox = `${sessionDir('ag-1', (await session()).id)}/outbox/out-f`;
+    fs.mkdirSync(outbox, { recursive: true });
+    fs.writeFileSync(`${outbox}/a.png`, 'png');
+    await agentReplies('out-f', { text: '', files: ['a.png'] });
+    await until(() => mirrored().length === 1);
+    expect(uploads).toEqual(['/attachments?sessionId=telegram-mirror']);
+    expect(mirrored()[0]).toMatchObject({ role: 'agent', text: '', attachments: [{ id: 'att-1' }] });
+  });
+
   it('does not mirror a reply sent to another chat', async () => {
     await fromTelegram('nd-seed', 'seed');
     await agentReplies('out-1', { text: 'al gruppo' }, 'telegram:-100');
@@ -277,6 +301,31 @@ describe('telegram mirror: Nanodeck → Telegram', () => {
     await agentReplies('out-1', { text: 'eccomi' });
     await until(() => mirrored().length === 1);
     expect(mirrored()[0]).toMatchObject({ role: 'agent', text: 'eccomi' });
+  });
+});
+
+describe('telegram mirror: attachments from Nanodeck', () => {
+  it('saves the file in the session inbox before the agent reads the message', async () => {
+    socket!.send(
+      JSON.stringify({
+        type: 'user_message',
+        id: 'f1',
+        timestamp: now(),
+        sessionId: 'telegram-mirror',
+        text: '📎 foto.png',
+        text_is_placeholder: true,
+        attachments: [{ id: 'a1', name: 'foto.png', mime: 'image/png', size: 3, path: '/attachments/a1' }],
+      }),
+    );
+    await until(() => frames.some((f) => f.type === 'ack'));
+    await Promise.all(routed);
+
+    expect(telegramSent).toEqual([{ platformId: CHAT, text: '[Nanodeck] 📎 foto.png' }]);
+    const content = JSON.parse((await inboundRows())[0].content);
+    expect(content.text).toBe('');
+    expect(content.attachments[0]).not.toHaveProperty('data');
+    const saved = `${sessionDir('ag-1', (await session()).id)}/${content.attachments[0].localPath}`;
+    expect(fs.readFileSync(saved, 'utf8')).toBe('img');
   });
 });
 
