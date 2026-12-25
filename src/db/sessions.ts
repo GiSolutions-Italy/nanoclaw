@@ -103,6 +103,21 @@ export async function getRecentConversationSessions(
   );
 }
 
+/** Thread ids of one chat's sessions, most recently active first, at most `limit`. */
+export async function getRecentThreadIds(channelType: string, platformId: string, limit: number): Promise<string[]> {
+  const rows = await getDb().all<{ thread_id: string }>(
+    `SELECT s.thread_id FROM sessions s
+       JOIN messaging_groups mg ON mg.id = s.messaging_group_id
+       WHERE mg.channel_type = ? AND mg.platform_id = ? AND s.thread_id IS NOT NULL
+       ORDER BY COALESCE(s.last_active, s.created_at) DESC
+       LIMIT ?`,
+    channelType,
+    platformId,
+    limit,
+  );
+  return rows.map((r) => r.thread_id);
+}
+
 export async function findSystemSession(agentGroupId: string, threadId: string): Promise<Session | undefined> {
   return getDb().get<Session>(
     `SELECT * FROM sessions
