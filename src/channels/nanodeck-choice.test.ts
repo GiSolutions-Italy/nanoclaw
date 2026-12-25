@@ -19,10 +19,11 @@ vi.mock('../session-manager.js', async () => ({
   writeSessionMessage: vi.fn().mockResolvedValue(undefined),
 }));
 
-import { closeDb, createAgentGroup, createMessagingGroup, initTestDb, runMigrations } from '../db/index.js';
+import { closeDb, createAgentGroup, initTestDb, runMigrations } from '../db/index.js';
 import { createPendingQuestion, createSession, getPendingApprovalsByAction, getSession } from '../db/sessions.js';
 import { setDeliveryAdapter } from '../delivery.js';
 import { registerApprovalHandler, requestApproval } from '../modules/approvals/primitive.js';
+import { REASON_PROMPT_TEXT } from '../modules/approvals/reason-capture.js';
 import { handleApprovalsResponse } from '../modules/approvals/response-handler.js';
 import { grantRole } from '../modules/permissions/db/user-roles.js';
 import { upsertUser } from '../modules/permissions/db/users.js';
@@ -204,8 +205,7 @@ describe('nanodeck channel: buttons', () => {
   it('shows an admin approval card with Approve and Reject, and Approve runs the action', async () => {
     const card = await requestTestApproval();
     expect(card).toMatchObject({ kind: 'approval', title: 'Install', question: 'Install jq?' });
-    // No Nanodeck chat exists yet: the card goes to the one chat the adapter can create.
-    expect(card.sessionId).toBe('telegram-mirror');
+    expect(card.sessionId).toBe('approvals');
     expect((card.options as Frame[]).slice(0, 2)).toEqual([
       { label: 'Approve', value: 'approve' },
       { label: 'Reject', value: 'reject' },
@@ -272,80 +272,42 @@ describe('nanodeck channel: approval cards without a thread', () => {
   };
   const sessionsSent = () => framesOf('choice_request').map((f) => f.sessionId);
 
-  it('shows the card in the latest Nanodeck chat, and the click carries that chat', async () => {
+  it('puts the card in the approvals chat, not in a known one, and the click carries it', async () => {
     await userMessage('u1', 'chat-a');
-    await userMessage('u2', 'chat-b');
-    await userMessage('u3', 'telegram-mirror');
     await deliver(approval);
     await until(() => framesOf('choice_request').length === 1);
-    expect(sessionsSent()).toEqual(['chat-b']);
+    expect(sessionsSent()).toEqual(['approvals']);
     expect(framesOf('mirror_message')).toHaveLength(0);
     click({ id: 'appr-1', value: 'b' });
     await until(() => onAction.mock.calls.length === 1);
-    expect(onAction.mock.calls[0][3]).toMatchObject({ threadId: 'chat-b' });
+    expect(onAction.mock.calls[0][3]).toMatchObject({ threadId: 'approvals' });
   });
 
-  it('finds the chat of a stored session after a restart', async () => {
-    await createMessagingGroup({
-      id: 'mg-nd',
-      channel_type: 'nanodeck',
-      platform_id: 'main',
-      instance: 'nanodeck',
-      name: 'Nanodeck',
-      is_group: 0,
-      unknown_sender_policy: 'public',
-      created_at: now(),
-    });
-    await createSession({
-      id: 'sess-nd',
-      agent_group_id: 'ag-1',
-      messaging_group_id: 'mg-nd',
-      thread_id: 'chat-stored',
-      agent_provider: null,
-      status: 'active',
-      container_status: 'stopped',
-      last_active: now(),
-      created_at: now(),
-    });
-    await deliver(approval);
-    await until(() => framesOf('choice_request').length === 1);
-    expect(sessionsSent()).toEqual(['chat-stored']);
-  });
-
-  it('creates the fallback chat before the card when there is no chat at all', async () => {
-    await deliver(approval);
-    await until(() => framesOf('choice_request').length === 1);
-    const sent = frames.filter((f) => f.type === 'mirror_message' || f.type === 'choice_request');
-    expect(sent.map((f) => [f.type, f.sessionId])).toEqual([
-      ['mirror_message', 'telegram-mirror'],
-      ['choice_request', 'telegram-mirror'],
-    ]);
-  });
-
-  it('moves the card on when the bridge no longer has the chat', async () => {
+  it('does not move the card to another chat when the bridge refuses it', async () => {
     await userMessage('u1', 'chat-a');
-    await userMessage('u2', 'chat-gone');
     await deliver(approval);
     await until(() => framesOf('choice_request').length === 1);
-    reply({ type: 'error', code: 'unknown_session', id: 'appr-1' });
-    await until(() => framesOf('choice_request').length === 2);
-    reply({ type: 'error', code: 'unknown_session', id: 'appr-1' });
-    await until(() => framesOf('choice_request').length === 3);
-    expect(sessionsSent()).toEqual(['chat-gone', 'chat-a', 'telegram-mirror']);
     reply({ type: 'error', code: 'unknown_session', id: 'appr-1' });
     await settled();
-    expect(framesOf('choice_request')).toHaveLength(3);
+    expect(sessionsSent()).toEqual(['approvals']);
+    expect(framesOf('mirror_message')).toHaveLength(0);
+  });
+
+  it('keeps the outcome and the reason prompt of such a card in the same chat', async () => {
+    const terminalCard = { title: 'Pick one', question: 'Which?', resolution: 'Expired' };
+    await deliver({ operation: 'edit', questionId: 'appr-1', messageId: 'c-x', text: 'Expired', terminalCard });
+    await deliver({ text: REASON_PROMPT_TEXT });
+    await deliver({ text: 'unrelated' });
+    await deliver({ operation: 'edit', text: 'Expired', terminalCard }, 'chat-z');
+    await until(() => framesOf('agent_message').length === 4);
+    expect(framesOf('agent_message').map((f) => f.sessionId)).toEqual(['approvals', 'approvals', undefined, 'chat-z']);
   });
 
   it('leaves a card with a thread, and an agent question without one, as they were', async () => {
-    await userMessage('u1', 'chat-a');
     await deliver(approval, 'chat-z');
     await deliver(question);
     await until(() => framesOf('choice_request').length === 2);
     expect(sessionsSent()).toEqual(['chat-z', undefined]);
-    reply({ type: 'error', code: 'unknown_session', id: 'appr-1' });
-    await settled();
-    expect(framesOf('choice_request')).toHaveLength(2);
   });
 });
 

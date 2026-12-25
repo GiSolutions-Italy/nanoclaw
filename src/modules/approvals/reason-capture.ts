@@ -39,7 +39,7 @@ const REASON_CAPTURE_WINDOW_MS = 5 * 60 * 1000;
 /** Cap on the relayed reason — one cheap guardrail against a wall of text landing in another team's agent context. */
 const MAX_REASON_LEN = 280;
 
-const PROMPT_TEXT =
+export const REASON_PROMPT_TEXT =
   "Reply with a one-line reason for the rejection — I'll relay it to the agent. " +
   'No reply within ~5 min declines it without a reason.';
 
@@ -117,7 +117,7 @@ export async function armReasonCapture(
       platformId,
       cardChat ? approvalCardThread(session, cardChat) : null,
       'chat-sdk',
-      JSON.stringify({ text: PROMPT_TEXT }),
+      JSON.stringify({ text: REASON_PROMPT_TEXT }),
       undefined,
       instance,
     );

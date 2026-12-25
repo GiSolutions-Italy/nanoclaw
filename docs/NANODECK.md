@@ -126,7 +126,7 @@ response handlers authorize and apply it.
 - `sessionId` is **omitted** on an agent question that belongs to no Nanodeck
   chat. The bridge refuses such a request (`unknown_session`), so it is not shown.
 - An approval card that belongs to no Nanodeck chat (asked from Telegram or by a
-  scheduled task, say) is placed by the adapter: see
+  scheduled task, say) goes to a dedicated chat: see
   [Approval cards without a chat](#approval-cards-without-a-chat).
 - `kind: "approval"` marks host-built admin cards; agent questions have no
   `kind`. Approval cards can have more than two buttons ("Reject with reason…";
@@ -139,16 +139,16 @@ response handlers authorize and apply it.
 
 ### Approval cards without a chat
 
-The bridge requires an existing chat, and the protocol has no frame to create
-one. The adapter therefore tries, in order:
+These cards are sent with `sessionId: "approvals"`, a chat kept for them. They
+never go to a conversation or to `telegram-mirror`. So do their outcome (`⏱️
+Timed out`, say) and the "reason?" prompt, sent as `agent_message`.
 
-1. the Nanodeck chats heard from since start (latest first), then those of
-   stored sessions (at most 5 in all);
-2. the next one each time the bridge answers `unknown_session` (deleted chat);
-3. the `telegram-mirror` chat, sending a short `mirror_message` first so that
-   the bridge creates it. Nothing is posted to Telegram.
-
-A brand-new ordinary chat per card would need a new bridge frame.
+**The bridge must provide the `approvals` chat**: create it on the first
+`choice_request` naming it, as it does `telegram-mirror` on `mirror_message`.
+As of 2026-12-25 the Nanodeck bridge does not: it answers `unknown_session`, the
+card is **not shown** (the host log says so) and nothing is approved. There is
+no fallback to another chat. A gateway request then expires as denied; other
+approvals stay pending.
 
 ### Clicks
 
