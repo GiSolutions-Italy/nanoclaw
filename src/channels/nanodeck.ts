@@ -44,7 +44,8 @@
  * Attached files (see nanodeck-attachments.ts) are downloaded before the message
  * is passed on and acked; a failed download leaves it un-acked. The agent's
  * files are uploaded to the chat first and referenced by id; one that cannot be
- * uploaded is named in the text instead.
+ * uploaded is named in the text instead. A file always needs a chat, so a
+ * message with files and none of its own is placed like an approval card (below).
  *
  * Buttons work as on the Chat SDK channels (Telegram): an ask_question, approval
  * cards included, goes out as `choice_request` (see nanodeck-cards.ts) and the
@@ -126,8 +127,8 @@ const PHASE3_TYPES = new Set(['attachment', 'choice', 'card', 'voice']);
 
 const SEEN_IDS_MAX = 2000;
 const SENT_CARDS_MAX = 500;
-/** How many Nanodeck chats an approval card with no chat of its own is offered to. */
-const CARD_CHATS_MAX = 5;
+/** How many Nanodeck chats a card or file with no chat of its own is offered to. */
+const FALLBACK_CHATS_MAX = 5;
 /** Chats of the bridge's own that are not Nanodeck conversations (`voicechat` is not listed in the UI). */
 const FIXED_CHATS = new Set([MIRROR_SESSION_ID, 'voicechat']);
 /** What a click that decided nothing is answered with (same wording as the Chat SDK bridge). */
@@ -514,14 +515,17 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
       .catch((err) => log.error('Nanodeck: failed to handle a card click', { err }));
   }
 
-  /** Chats to offer a card that has none, best first; the mirror chat is the last resort. */
-  async function cardChats(): Promise<string[]> {
-    const stored = await getRecentThreadIds('nanodeck', PLATFORM_ID, CARD_CHATS_MAX).catch((err) => {
+  /** Chats to offer a card or file that has none, best first; the mirror chat is the last resort. */
+  async function fallbackChats(): Promise<string[]> {
+    const stored = await getRecentThreadIds('nanodeck', PLATFORM_ID, FALLBACK_CHATS_MAX).catch((err) => {
       log.warn('Nanodeck: could not look up known chats', { err });
       return [];
     });
     const known = [...new Set([...[...recentChats].reverse(), ...stored])];
-    return [...known.filter((c) => ID_RE.test(c) && !FIXED_CHATS.has(c)).slice(0, CARD_CHATS_MAX), MIRROR_SESSION_ID];
+    return [
+      ...known.filter((c) => ID_RE.test(c) && !FIXED_CHATS.has(c)).slice(0, FALLBACK_CHATS_MAX),
+      MIRROR_SESSION_ID,
+    ];
   }
 
   /** Frames that put a card in `chat`, in sending order. */
@@ -564,7 +568,7 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
     let session = threadId !== null && ID_RE.test(threadId) ? threadId : null;
     let frames: Record<string, unknown>[];
     if (session === null && card.kind === 'approval') {
-      const [chat, ...rest] = await cardChats();
+      const [chat, ...rest] = await fallbackChats();
       session = chat;
       frames = cardFrames(frame, chat);
       unplaced.set(questionId, { frame, chat, rest });
@@ -761,7 +765,7 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
 
   async function mirrorNow({ id, role, text, ts, files, declaredFiles }: MirrorMessage): Promise<boolean> {
     if (!isConnected()) return false;
-    const { ids, note } = await uploadAttachments(files ?? [], declaredFiles, MIRROR_SESSION_ID, uploadAccess());
+    const { ids, note } = await uploadAttachments(files ?? [], declaredFiles, [MIRROR_SESSION_ID], uploadAccess());
     return replyParts([text, note].filter(Boolean).join('\n\n'), ids).every((part, i) =>
       sendFrame({
         type: 'mirror_message',
@@ -861,8 +865,12 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
       if (card) return sendChoice(threadId, card, base);
       // Non-bridge thread ids (e.g. the host's `system:` namespace) are not chat ids.
       const sessionId = threadId !== null && ID_RE.test(threadId) ? threadId : null;
-      const session = sessionId !== null ? { sessionId } : {};
-      const { ids, note } = await uploadAttachments(files, declared, sessionId, uploadAccess());
+      // Scheduled tasks and other conversations name no chat: text may go without one, a file may not.
+      const chats = sessionId !== null ? [sessionId] : files.length ? await fallbackChats() : [];
+      const uploaded = await uploadAttachments(files, declared, chats, uploadAccess());
+      const { ids, note } = uploaded;
+      const chat = sessionId ?? uploaded.sessionId;
+      const session = chat !== null ? { sessionId: chat } : {};
       const parts = replyParts([text?.trim() ? text : '', note].filter(Boolean).join('\n\n'), ids);
       let firstId: string | undefined;
       for (const [i, part] of parts.entries()) {

@@ -36,7 +36,7 @@ inbound message attributed to `nanodeck:gianluca`.
 | [Telegram notifications](#telegram-notifications) | Yes, on request of the bridge (`telegram_notify`). No browser push: that belongs to the Nanodeck side (not verified) |
 
 Not supported: the protocol's `attachment`, `choice`, `card` and `voice` frame
-types (debug log only), outbound files and reactions. Choice questions and cards
+types (debug log only) and reactions. Choice questions and cards
 do not use the `choice` and `card` frames: see
 [Buttons and cards](#buttons-and-cards).
 
@@ -395,8 +395,14 @@ session inbox; the agent sees `/workspace/inbox/<message>/<file>`. With
 `POST /attachments?sessionId=<chat>`, then referenced by id in `agent_message`,
 or in `mirror_message` for replies in the Telegram chat.
 
+- The bridge ties every file to a chat. A message with files that names none
+  (scheduled task, or sent from a conversation on another channel) goes to the
+  latest Nanodeck chat known, then to older ones if the bridge has deleted it,
+  and last to the `telegram-mirror` chat (same order as
+  [approval cards](#approval-cards-without-a-chat)). A reply that does name a
+  chat is never moved to another one.
 - A file that is not attached (type not accepted by the bridge, too large, upload
-  failed, unreadable, no chat) is named in the text: `⚠️ File non allegato: …`.
+  failed, unreadable) is named in the text: `⚠️ File non allegato: …`.
   It is not retried.
 - More than 5 files are spread over several messages.
 - Files the user sends **from Telegram** are not mirrored.
