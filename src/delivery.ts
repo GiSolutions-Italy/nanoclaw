@@ -432,7 +432,7 @@ async function completeDelivery(
       );
       for (const hook of postDeliveryHooks) {
         try {
-          await hook(msg, session, { firstDelivery });
+          await hook(msg, session, { firstDelivery, files: sentFiles.get(msg) });
         } catch (err) {
           log.warn('Post-delivery hook failed', { messageId: msg.id, sessionId: session.id, err });
         }
@@ -738,6 +738,7 @@ async function deliverMessage(
     fileCount: files?.length,
   });
 
+  if (files) sentFiles.set(msg, files);
   clearOutbox(session.agent_group_id, session.id, msg.id);
 
   return platformMsgId;
@@ -766,7 +767,12 @@ export interface PostDeliveryInfo {
    * hook only ever observes user-facing rows.
    */
   firstDelivery: boolean;
+  /** The files handed to the channel; their outbox copies are already gone. */
+  files?: OutboundFile[];
 }
+
+/** Files of a row just sent, kept for its post-delivery hooks. */
+const sentFiles = new WeakMap<object, OutboundFile[]>();
 
 export type PostDeliveryHook = (msg: OutboundMessage, session: Session, info: PostDeliveryInfo) => void | Promise<void>;
 

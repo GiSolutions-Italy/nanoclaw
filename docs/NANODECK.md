@@ -8,6 +8,7 @@ This fork (`GiSolutions-Italy/nanoclaw`) adds the following to upstream NanoClaw
 | Nanodeck web channel adapter | `src/channels/nanodeck.ts`, one import in `src/channels/index.ts` |
 | One agent session per Nanodeck chat | `src/channels/nanodeck.ts` |
 | Inbound voice notes | `src/channels/nanodeck-voice.ts` |
+| File attachments, both ways | `src/channels/nanodeck-attachments.ts`, `files` in the post-delivery hook (`src/delivery.ts`) |
 | Buttons and approval cards | `src/channels/nanodeck.ts`, `src/channels/nanodeck-cards.ts` |
 | Telegram mirror module | `src/modules/telegram-mirror/`, one import in `src/modules/index.ts` |
 | Dependencies | `ws`, `@types/ws` (`package.json`, `pnpm-lock.yaml`) |
@@ -341,22 +342,49 @@ is defined in `src/modules/telegram-mirror/bridge.ts`.
 | Direction | Frame | Meaning |
 |-----------|-------|---------|
 | bridge → adapter | `user_message {id, timestamp, text, sessionId?}` | User text, delivered at least once (max 8000 characters) |
+| bridge → adapter | `user_message {…, attachments: [{id, name, mime, size, path}], text_is_placeholder?}` | Attached files |
 | bridge → adapter | `user_message {id, timestamp, kind: "voice", duration_ms, mime, audio_path, sessionId?}` | Voice note |
 | adapter → bridge | `ack {id}` | Message taken in charge |
 | adapter → bridge | `transcript {id, text}` | Voice note transcribed |
 | adapter → bridge | `transcript_error {id, error}` | Voice note not transcribed |
-| adapter → bridge | `agent_message {id, timestamp, text, sessionId?}` | Agent reply, split above 32000 characters |
+| adapter → bridge | `agent_message {id, timestamp, text, sessionId?, attachments?: [{id}]}` | Agent reply, split above 32000 characters |
 | bridge → adapter | `ack {id}` | `agent_message` stored |
 | adapter → bridge | `choice_request {id, sessionId?, title, question, options: [{label, value}], kind?}` | Card with buttons; `kind` is `approval` or absent |
 | bridge → adapter | `choice_response {id, sessionId?, value}` | Button click |
-| adapter → bridge | `mirror_message {id, sessionId: "telegram-mirror", role, text, ts}` | Telegram chat line; `ts` in milliseconds |
+| adapter → bridge | `mirror_message {id, sessionId: "telegram-mirror", role, text, ts, attachments?: [{id}]}` | Telegram chat line; `ts` in milliseconds |
 | bridge → adapter | `telegram_notify {id, chatId, title, preview, ts}` | Post a notification on Telegram |
 | adapter → bridge | `telegram_notify_ack {id}` | Notification sent |
 | both | `ping` / `pong` | Heartbeat, in addition to native WebSocket pings |
 | bridge → adapter | `error {code, message, id?}` | Logged; the socket stays open |
 
-`attachment`, `choice`, `card`, `voice` and unknown types are ignored. So are
+`attachment`, `choice`, `card`, `voice` (reserved) and unknown types are ignored. So are
 binary frames. Incoming frames are capped at 64 KiB.
+
+## Attachments
+
+Files travel over HTTP on the adapter port (same Bearer token); frames only
+reference them.
+
+**Received.** Each `path` of a `user_message` is downloaded and saved in the
+session inbox; the agent sees `/workspace/inbox/<message>/<file>`. With
+`text_is_placeholder` the text is ignored.
+
+- The ack follows the download. A failed download (network, timeout, 401, 429,
+  5xx) leaves the message un-acked, so it is retried when the bridge reconnects.
+- A file that can never be fetched (404, malformed reference) is named in the
+  message as `[attachment not available: …]`, which is then acked.
+- In the Telegram chat, the `[Nanodeck]` echo lists the file names; the files are
+  not sent to Telegram.
+
+**Sent.** The agent's files (`send_file`) are uploaded with
+`POST /attachments?sessionId=<chat>`, then referenced by id in `agent_message`,
+or in `mirror_message` for replies in the Telegram chat.
+
+- A file that is not attached (type not accepted by the bridge, too large, upload
+  failed, unreadable, no chat) is named in the text: `⚠️ File non allegato: …`.
+  It is not retried.
+- More than 5 files are spread over several messages.
+- Files the user sends **from Telegram** are not mirrored.
 
 ## Updating the host
 
@@ -385,9 +413,10 @@ bash setup/lib/restart.sh
 As of 2026-12-24:
 
 - Implemented: text chat, parallel chats (one session per chat), inbound voice
-  notes, Telegram mirror and notifications, approval buttons, choice questions and cards.
+  notes, file attachments, Telegram mirror and notifications, approval buttons, choice
+  questions and cards.
 - Not implemented: browser push notifications, `attachment`, `choice`, `card` and
-  `voice` frames, outbound files, `status` frames, a limit on parallel sessions.
+  `voice` frames, mirroring files sent from Telegram, `status` frames, a limit on parallel sessions.
 - The Telegram channel adapter is not part of this repository. The mirror needs
   it installed on the host (`/add-telegram`). That install edits tracked files,
   which can make `git pull` stop on local changes: check `git status` first.

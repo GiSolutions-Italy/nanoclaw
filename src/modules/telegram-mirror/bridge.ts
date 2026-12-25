@@ -9,8 +9,9 @@
  *     id: string,                    // unique; same id = same message
  *     sessionId: 'telegram-mirror',  // always
  *     role: 'user' | 'agent',        // who wrote it in the Telegram chat
- *     text: string,
- *     ts: number                     // milliseconds since the epoch
+ *     text: string,                  // may be empty when there are attachments
+ *     ts: number,                    // milliseconds since the epoch
+ *     attachments?: [{ id: string }] // uploaded first, to the same sessionId
  *   }
  *
  * In the other direction the bridge sends an ordinary `user_message` with
@@ -24,7 +25,7 @@
  * The adapter answers `{ type: 'telegram_notify_ack', id }` once Telegram has
  * accepted the message. No ack means not sent: the bridge retries once.
  */
-import type { InboundEvent } from '../../channels/adapter.js';
+import type { InboundEvent, OutboundFile } from '../../channels/adapter.js';
 
 export const MIRROR_SESSION_ID = 'telegram-mirror';
 
@@ -33,6 +34,10 @@ export interface MirrorMessage {
   role: 'user' | 'agent';
   text: string;
   ts: number;
+  /** Files of an agent reply, for the channel to upload. */
+  files?: OutboundFile[];
+  /** Names the reply lists, so one that could not be read is reported. */
+  declaredFiles?: string[];
 }
 
 /** A message typed on Nanodeck into the mirrored chat. */
