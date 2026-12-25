@@ -140,6 +140,9 @@ export async function downloadAttachments(
 /** Why a file was not attached, in the words shown to the user. */
 class NotAttached extends Error {}
 
+/** The bridge does not have the chat the file was uploaded to (deleted, typically). */
+class ChatGone extends NotAttached {}
+
 const UPLOAD_REFUSALS: Record<number, string> = {
   413: 'file troppo grande',
   415: 'formato non supportato',
@@ -166,6 +169,7 @@ async function upload(file: OutboundFile, sessionId: string, access: BridgeAcces
   if (res.status !== 201) {
     await res.body?.cancel();
     log.warn('Nanodeck: attachment upload refused', { status: res.status });
+    if (res.status === 404) throw new ChatGone('caricamento non riuscito');
     throw new NotAttached(UPLOAD_REFUSALS[res.status] ?? 'caricamento non riuscito');
   }
   const { id } = (await res.json()) as { id?: unknown };
@@ -174,32 +178,44 @@ async function upload(file: OutboundFile, sessionId: string, access: BridgeAcces
 }
 
 /**
- * Upload the agent's files to one chat. Never throws: what could not be attached
- * comes back as `note`, to be sent with the text.
+ * Upload the agent's files to one chat: the first of `chats` the bridge has.
+ * A file can only be referenced from the chat it was uploaded to, so the
+ * returned `sessionId` is where the message carrying `ids` must go (null when
+ * nothing was uploaded).
  *
- * `declared` are the names the agent's message lists; one with no file (the host
- * could not read it) is reported too.
+ * Never throws: what could not be attached comes back as `note`, to be sent with
+ * the text. `declared` are the names the agent's message lists; one with no file
+ * (the host could not read it) is reported too.
  */
 export async function uploadAttachments(
   files: OutboundFile[],
   declared: unknown,
-  sessionId: string | null,
+  chats: string[],
   access: BridgeAccess,
-): Promise<{ ids: string[]; note: string }> {
+): Promise<{ ids: string[]; note: string; sessionId: string | null }> {
   const ids: string[] = [];
   const failures: string[] = [];
   const fail = (name: string, reason: string) => failures.push(`⚠️ File non allegato: ${name} (${reason})`);
+  let next = 0;
   for (const file of files) {
-    try {
-      if (sessionId === null) throw new NotAttached('nessuna chat di destinazione');
-      ids.push(await upload(file, sessionId, access));
-    } catch (err) {
-      if (!(err instanceof NotAttached)) log.warn('Nanodeck: attachment upload failed', { err });
-      fail(file.filename, err instanceof NotAttached ? err.message : 'caricamento non riuscito');
+    for (;;) {
+      try {
+        if (next >= chats.length) throw new NotAttached('nessuna chat di destinazione');
+        ids.push(await upload(file, chats[next], access));
+      } catch (err) {
+        // Move on only while nothing is uploaded: one message, one chat.
+        if (err instanceof ChatGone && !ids.length && next < chats.length - 1) {
+          next++;
+          continue;
+        }
+        if (!(err instanceof NotAttached)) log.warn('Nanodeck: attachment upload failed', { err });
+        fail(file.filename, err instanceof NotAttached ? err.message : 'caricamento non riuscito');
+      }
+      break;
     }
   }
   for (const name of Array.isArray(declared) ? declared : []) {
     if (typeof name === 'string' && !files.some((f) => f.filename === name)) fail(name, 'file non leggibile');
   }
-  return { ids, note: failures.join('\n') };
+  return { ids, note: failures.join('\n'), sessionId: ids.length ? chats[next] : null };
 }
