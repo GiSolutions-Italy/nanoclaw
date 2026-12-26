@@ -10,6 +10,7 @@ This fork (`GiSolutions-Italy/nanoclaw`) adds the following to upstream NanoClaw
 | Inbound voice notes | `src/channels/nanodeck-voice.ts` |
 | File attachments, both ways | `src/channels/nanodeck-attachments.ts`, `files` in the post-delivery hook (`src/delivery.ts`) |
 | Buttons and approval cards | `src/channels/nanodeck.ts`, `src/channels/nanodeck-cards.ts` |
+| Model-written chat titles | `src/channels/nanodeck-title.ts` |
 | Telegram mirror module | `src/modules/telegram-mirror/`, one import in `src/modules/index.ts` |
 | Dependencies | `ws`, `@types/ws` (`package.json`, `pnpm-lock.yaml`) |
 | Tests | `src/channels/nanodeck*.test.ts`, `src/modules/telegram-mirror/index.test.ts` |
@@ -30,6 +31,7 @@ inbound message attributed to `nanodeck:gianluca`.
 |---------|--------------|
 | Text chat | Yes |
 | [Parallel chats](#parallel-chats) | Yes, one agent session per chat with a `per-thread` wiring |
+| [Chat titles](#chat-titles) | Yes, needs a logged-in `claude` CLI on the host |
 | Inbound [voice notes](#voice-notes) | Yes |
 | [Telegram mirror](#telegram-mirror) | Yes, both ways, text only |
 | [Approval buttons, choice questions and cards](#buttons-and-cards) | Yes |
@@ -99,6 +101,34 @@ would run code an agent can change. Copy the script somewhere only you can edit.
 `VOICE_RETENTION_DAYS` (default 5, `0` = never) expires the `nanodeck-voice-*`
 files in session inboxes, at startup and every 6 hours. The transcript stays in
 the session history. The bridge expires its own copies.
+
+## Chat titles
+
+The bridge sends `title_request {id, sessionId, text}` for the first message of
+a chat. The adapter answers `title {id, title}` with a summary of at most 5
+words (a longer reply is cut to the first 5), in the language of the message.
+
+The model call is `claude -p` **on the host**, outside every agent session and
+container: the chat's history and the agent see nothing of it. The message goes
+in on stdin, and the CLI runs with no tools, MCP servers, hooks, skills or
+project settings, and saves no transcript. Calls run one at a time, 60 s each at
+most. If one fails (or the reply is empty) nothing is sent, the host log says
+`chat title not generated`, and the bridge keeps its truncated title.
+
+**Required on the host.** No credential is configured here, and the gateway's
+vault is not used (it serves agent containers only):
+
+1. The `claude` CLI installed where the service user can run it (the generated
+   service `PATH` includes `~/.local/bin`, `/usr/local/bin` and `/usr/bin`).
+2. That user logged in to it (`claude auth login`, or `claude setup-token`).
+
+```
+NANODECK_CLAUDE_BIN=claude      # or an absolute path
+NANODECK_TITLE_MODEL=haiku
+```
+
+The CLI must support `--safe-mode` and `--tools` (checked with 2.1.355). Each
+title is billed to the host's Claude account.
 
 ## Buttons and cards
 
@@ -367,6 +397,8 @@ is defined in `src/modules/telegram-mirror/bridge.ts`.
 | adapter → bridge | `choice_request {id, sessionId?, title, question, options: [{label, value}], kind?}` | Card with buttons; `kind` is `approval` or absent |
 | bridge → adapter | `choice_response {id, sessionId?, value}` | Button click |
 | adapter → bridge | `mirror_message {id, sessionId: "telegram-mirror", role, text, ts, attachments?: [{id}]}` | Telegram chat line; `ts` in milliseconds |
+| bridge → adapter | `title_request {id, sessionId, text}` | Ask for a chat title |
+| adapter → bridge | `title {id, title}` | At most 5 words; not sent on failure |
 | bridge → adapter | `telegram_notify {id, chatId, title, preview, ts}` | Post a notification on Telegram |
 | adapter → bridge | `telegram_notify_ack {id}` | Notification sent |
 | both | `ping` / `pong` | Heartbeat, in addition to native WebSocket pings |
