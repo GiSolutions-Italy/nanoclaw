@@ -15,6 +15,8 @@
  *   adapter → bridge  mirror_message {id, sessionId, role, text, ts}
  *                     (Telegram mirror, see modules/telegram-mirror/bridge.ts;
  *                     carries attachments like agent_message)
+ *   bridge → adapter  title_request {id, sessionId, text}
+ *   adapter → bridge  title {id, title}                     (nothing on failure)
  *   bridge → adapter  telegram_notify {id, chatId, title, preview, ts}
  *   adapter → bridge  telegram_notify_ack {id}              (sent on Telegram)
  *   both ways         ping / pong (JSON), plus native WS ping frames
@@ -56,6 +58,10 @@
  * chat of its own goes to the latest Nanodeck chat known, then (on
  * `unknown_session`) to older ones, and last to the `telegram-mirror` chat,
  * which the bridge creates on the first `mirror_message`.
+ *
+ * Chat titles (see nanodeck-title.ts): a `title_request` is answered by a model
+ * call on the host, outside the chat's agent session, one at a time. If it fails
+ * nothing is sent and the bridge keeps its own truncated title.
  *
  * Reliability:
  *  - Reconnects with exponential backoff (+ jitter); the counter resets once a
@@ -103,6 +109,7 @@ import {
 } from './nanodeck-voice.js';
 import { downloadAttachments, MAX_ATTACHMENTS, uploadAttachments } from './nanodeck-attachments.js';
 import { cardText, choiceCard, type ChoiceCard } from './nanodeck-cards.js';
+import { DEFAULT_CLAUDE_BIN, DEFAULT_TITLE_MODEL, generateTitle } from './nanodeck-title.js';
 import { resolveQuestionRender } from './question-render-registry.js';
 
 export const NANODECK_URL_ENV = 'NANODECK_ADAPTER_URL';
@@ -176,6 +183,10 @@ export interface NanodeckOptions {
   /** Days to keep voice audio in session inboxes; 0 keeps it forever. */
   voiceRetentionDays?: number;
   sessionsDir?: string;
+  /** Claude Code CLI used for chat titles, and the model it is asked for. */
+  claudeBin?: string;
+  titleModel?: string;
+  titleTimeoutMs?: number;
 }
 
 const setting = (key: string): string | undefined => (process.env[key] ?? envValue(key))?.trim() || undefined;
@@ -186,6 +197,14 @@ export function resolveVoiceConfig(): { transcribeScript: string; voiceRetention
   return {
     transcribeScript: setting('NANODECK_TRANSCRIBE_SCRIPT') ?? DEFAULT_TRANSCRIBE_SCRIPT,
     voiceRetentionDays: Number.isFinite(days) && days >= 0 ? days : DEFAULT_RETENTION_DAYS,
+  };
+}
+
+/** Chat title settings (env or `.env`). No credentials: the CLI uses the host's own login. */
+export function resolveTitleConfig(): { claudeBin: string; titleModel: string } {
+  return {
+    claudeBin: setting('NANODECK_CLAUDE_BIN') ?? DEFAULT_CLAUDE_BIN,
+    titleModel: setting('NANODECK_TITLE_MODEL') ?? DEFAULT_TITLE_MODEL,
   };
 }
 
@@ -245,6 +264,9 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
   const uploadTimeoutMs = opts.uploadTimeoutMs ?? 15_000;
   const retentionDays = opts.voiceRetentionDays ?? DEFAULT_RETENTION_DAYS;
   const sessionsDir = opts.sessionsDir ?? path.join(DATA_DIR, 'v2-sessions');
+  const claudeBin = opts.claudeBin ?? DEFAULT_CLAUDE_BIN;
+  const titleModel = opts.titleModel ?? DEFAULT_TITLE_MODEL;
+  const titleTimeoutMs = opts.titleTimeoutMs ?? 60_000;
   // Host only: the URL may embed credentials, the token never leaves the header.
   const bridgeHost = new URL(opts.url).host;
 
@@ -270,6 +292,11 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
   /** Mirror lines go out in the order they happened, even while one is uploading. */
   let mirrorQueue: Promise<unknown> = Promise.resolve();
   let sweepTimer: NodeJS.Timeout | null = null;
+
+  /** One model call at a time: a reconnect can redeliver a backlog of requests. */
+  let titleQueue: Promise<void> = Promise.resolve();
+  /** title_request ids waiting or running. */
+  const titling = new Set<string>();
 
   /** Ids already handed to the host (insertion-ordered, capped). */
   const seen = new Set<string>();
@@ -428,6 +455,9 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
       case 'user_message':
         await handleUserMessage(frame);
         return;
+      case 'title_request':
+        handleTitleRequest(frame);
+        return;
       case 'telegram_notify':
         // Not awaited: a slow Telegram send must not hold up the chat frames behind it.
         void handleTelegramNotify(frame);
@@ -442,6 +472,37 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
           log.debug('Nanodeck: ignoring unknown frame type', { type: typeof type === 'string' ? type : typeof type });
         }
     }
+  }
+
+  /** Queued apart from the frame loop; never touches the host or the chat's session. */
+  function handleTitleRequest(frame: Record<string, unknown>): void {
+    const { id, text } = frame;
+    if (typeof id !== 'string' || !ID_RE.test(id) || typeof text !== 'string' || !text.trim()) {
+      log.debug('Nanodeck: dropping invalid title_request');
+      return;
+    }
+    if (titling.has(id)) return;
+    titling.add(id);
+    const { signal } = abort;
+    titleQueue = titleQueue.then(async () => {
+      try {
+        if (signal.aborted) return;
+        const title = await generateTitle({
+          bin: claudeBin,
+          model: titleModel,
+          text,
+          timeoutMs: titleTimeoutMs,
+          signal,
+        });
+        if (title) sendOrKeep({ type: 'title', id, title });
+        else log.warn('Nanodeck: chat title not generated', { id, error: 'empty reply' });
+      } catch (err) {
+        // Nothing is sent: the bridge falls back to its own title.
+        log.warn('Nanodeck: chat title not generated', { id, error: err instanceof Error ? err.message : 'unknown' });
+      } finally {
+        titling.delete(id);
+      }
+    });
   }
 
   async function handleTelegramNotify(frame: Record<string, unknown>): Promise<void> {
@@ -893,7 +954,7 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
 registerChannelAdapter('nanodeck', {
   factory: () => {
     const cfg = resolveNanodeckConfig();
-    return cfg ? createNanodeckAdapter({ ...cfg, ...resolveVoiceConfig() }) : null;
+    return cfg ? createNanodeckAdapter({ ...cfg, ...resolveVoiceConfig(), ...resolveTitleConfig() }) : null;
   },
   defaults: NANODECK_DEFAULTS,
 });
