@@ -350,26 +350,166 @@ describe('nanodeck channel: approval cards without a thread', () => {
 });
 
 describe('nanodeck channel: cards without buttons', () => {
-  it('sends a send_card card as text, keeping only link actions', async () => {
-    await deliver({
-      type: 'card',
+  const reply = (frame: Frame) => socket.send(JSON.stringify(frame));
+  const send = async (content: unknown, threadId: string | null = 'chat-a') => {
+    const before = framesOf('agent_message').length;
+    const id = await deliver(content, threadId, 'out-1');
+    await until(() => framesOf('agent_message').length > before);
+    return { id, frame: framesOf('agent_message')[before] };
+  };
+  const report = {
+    type: 'card',
+    card: {
+      title: 'Report',
+      description: 'All good',
+      children: [
+        'line',
+        { text: 'other' },
+        { type: 'Text', props: { content: 'strong', style: 'bold' } },
+        { type: 'Fields', children: [{ type: 'Field', props: { label: 'CPU', value: 3 } }] },
+        { type: 'Table', props: { headers: ['a', 'b'], rows: [[1, '']], align: ['left'], caption: 'Cap' } },
+        {
+          type: 'Chart',
+          props: {
+            title: 'Trend',
+            chart: { type: 'line', categories: ['nov', 'dec'], series: [{ name: 's', values: [1, 2] }], yLabel: 'y' },
+          },
+        },
+        { type: 'Chart', props: { title: 'Share', chart: { type: 'pie', segments: [{ label: 'x', value: 4 }] } } },
+        { type: 'Divider' },
+      ],
+      actions: [
+        { label: 'Open', url: 'https://example.invalid', style: 'primary' },
+        { label: 'No callback' },
+        { label: 'Not web', url: 'mailto:a@example.invalid' },
+      ],
+    },
+  };
+  const small = { type: 'card', card: { title: 'T', children: ['body'] }, fallbackText: 'short version' };
+
+  it('sends a send_card card in the protocol format, in one frame without text', async () => {
+    const { id, frame } = await send(report);
+    expect(id).toBe('a-out-1');
+    expect(frame).toEqual({
+      type: 'agent_message',
+      id: 'a-out-1',
+      timestamp: expect.any(String),
+      sessionId: 'chat-a',
       card: {
         title: 'Report',
         description: 'All good',
         children: [
-          'line',
-          { text: 'other' },
-          { type: 'Fields', children: [{ type: 'Field', props: { label: 'CPU', value: 3 } }] },
-          { type: 'Table', props: { headers: ['a', 'b'], rows: [[1, 2]] } },
+          { type: 'text', content: 'line' },
+          { type: 'text', content: 'other' },
+          { type: 'text', content: 'strong', style: 'bold' },
+          { type: 'fields', children: [{ label: 'CPU', value: '3' }] },
+          { type: 'table', headers: ['a', 'b'], rows: [['1', '']], align: ['left'], caption: 'Cap' },
+          {
+            type: 'chart',
+            title: 'Trend',
+            chart: {
+              type: 'line',
+              categories: ['nov', 'dec'],
+              series: [
+                {
+                  name: 's',
+                  data: [
+                    { label: 'nov', value: 1 },
+                    { label: 'dec', value: 2 },
+                  ],
+                },
+              ],
+              yLabel: 'y',
+            },
+          },
+          { type: 'chart', title: 'Share', chart: { type: 'pie', segments: [{ label: 'x', value: 4 }] } },
+          { type: 'divider' },
         ],
-        actions: [{ label: 'Open', url: 'https://example.invalid' }, { label: 'No callback' }],
+        actions: [{ label: 'Open', url: 'https://example.invalid' }],
       },
+      fallbackText: expect.stringContaining('CPU: 3'),
     });
-    await until(() => framesOf('agent_message').length === 1);
-    expect(framesOf('agent_message')[0].text).toBe(
-      'Report\n\nAll good\n\nline\n\nother\n\nCPU: 3\n\na | b\n1 | 2\n\nOpen: https://example.invalid',
-    );
     expect(framesOf('choice_request')).toHaveLength(0);
+  });
+
+  it("uses the agent's fallback text, cut at 32000 characters", async () => {
+    expect((await send(small)).frame.fallbackText).toBe('short version');
+    const long = await send({ ...small, fallbackText: 'x'.repeat(40_000) });
+    expect(long.frame.fallbackText).toBe('x'.repeat(32_000));
+  });
+
+  const pie = (segments: number) => ({
+    type: 'Chart',
+    props: {
+      title: 'P',
+      chart: { type: 'pie', segments: Array.from({ length: segments }, (_, i) => ({ label: `s${i}`, value: 1 })) },
+    },
+  });
+
+  it.each([
+    ['too many parts', Array.from({ length: 11 }, () => 'p')],
+    ['too long a string', ['x'.repeat(2501)]],
+    ['too much text in all', Array.from({ length: 5 }, () => 'x'.repeat(2500))],
+    ['too many slices', [pie(9)]],
+    ['an unknown part', [{ type: 'Button' }]],
+  ])('sends a card with %s as text', async (_name, children) => {
+    const { frame } = await send({ type: 'card', card: { title: 'Big', children }, fallbackText: 'plain' });
+    expect(frame.card).toBeUndefined();
+    expect(frame.fallbackText).toBeUndefined();
+    expect(frame.text).toContain('Big');
+  });
+
+  it('shortens the fallback text to keep the frame within 64 KiB', async () => {
+    const { frame } = await send({ ...small, fallbackText: '€'.repeat(32_000) });
+    expect(frame.card).toBeDefined();
+    expect((frame.fallbackText as string).length).toBeLessThan(32_000);
+    const bytes = Buffer.byteLength(JSON.stringify(frame));
+    expect(bytes).toBeLessThanOrEqual(64 * 1024);
+    expect(bytes).toBeGreaterThan(64 * 1024 - 3);
+  });
+
+  it('sends a card too big for a frame as text', async () => {
+    // Control characters take six bytes each in JSON.
+    const children = Array.from({ length: 5 }, () => `a${'\u0001'.repeat(2300)}`);
+    const { frame } = await send({ type: 'card', card: { children }, fallbackText: 'plain' });
+    expect(frame.card).toBeUndefined();
+    expect(frame.text).toContain('a');
+  });
+
+  it('sends a card with files as text', async () => {
+    const { frame } = await send({ ...small, files: ['missing.txt'] });
+    expect(frame.card).toBeUndefined();
+    expect(frame.text).toContain('T\n\nbody');
+  });
+
+  it('sends only text to the telegram-mirror chat', async () => {
+    const { frame } = await send(small, 'telegram-mirror');
+    expect(frame.card).toBeUndefined();
+    expect(frame.text).toBe('T\n\nbody');
+  });
+
+  it.each(['invalid_card', 'invalid_text'])('on %s sends the fallback text once', async (code) => {
+    const { id } = await send(small);
+    reply({ type: 'error', code, id, message: 'nope' });
+    await until(() => framesOf('agent_message').length === 2);
+    expect(framesOf('agent_message')[1]).toEqual({
+      type: 'agent_message',
+      id,
+      timestamp: expect.any(String),
+      sessionId: 'chat-a',
+      text: 'short version',
+    });
+    reply({ type: 'error', code, id, message: 'nope' });
+    await settled();
+    expect(framesOf('agent_message')).toHaveLength(2);
+  });
+
+  it('forgets a card once it is acked', async () => {
+    const { id } = await send(small);
+    reply({ type: 'ack', id });
+    reply({ type: 'error', code: 'invalid_card', id });
+    await settled();
+    expect(framesOf('agent_message')).toHaveLength(1);
   });
 
   it('sends a question with no options as text', async () => {
