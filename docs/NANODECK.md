@@ -134,7 +134,8 @@ title is billed to the host's Claude account.
 
 Two frames carry buttons: `choice_request` (the card, adapter → bridge) and
 `choice_response` (the click, bridge → adapter). There is no `card_response`
-frame, and `card` is one of the ignored frame types.
+frame, and `card` is one of the ignored frame types. Cards without buttons are a
+field of `agent_message`: see [Cards without buttons](#cards-without-buttons).
 
 The host side is the same as on Telegram (`chat-sdk-bridge.ts`): the host sends
 an `ask_question`, the click comes back through `onAction`, and the core
@@ -234,11 +235,38 @@ The adapter has no timer of its own; it depends on who asked.
 A gateway request that needs its own presentation (`displayFields`) is not
 shown on Nanodeck, and so is not approved.
 
-**Cards without buttons** (`send_card`, or a question with no options) are sent
-as an `agent_message`: title, description, content, and link actions as
-`label: url`. A chart keeps only its title.
+### Cards without buttons
 
-**Who receives approvals.** Approval cards go to an admin or owner, preferring
+A `send_card` card goes as one `agent_message`, with no `text`:
+
+```json
+{"type": "agent_message", "id": "a-…", "timestamp": "…", "sessionId": "<chat id>",
+ "card": {"title": "…", "children": [{"type": "text", "content": "…"}]},
+ "fallbackText": "…"}
+```
+
+- The card is converted to the protocol's format (`nanodeck-cards.ts`). Text
+  children become `text` parts; numbers in fields and tables become strings;
+  chart series become `{label, value}` pairs; only actions with a label and an
+  `http`/`https` URL are kept.
+- `fallbackText` is the agent's own, or else the card as text; at most 32000
+  characters, and shortened further if the frame would pass 64 KiB.
+- The card goes **as text** instead (title, description, content, `label: url`
+  links; a chart keeps only its title) when it breaks a protocol limit (for
+  example more than 8 slices or series, which `send_card` allows), has an
+  unknown part, does not fit in a frame even with a shortened fallback, has
+  files attached, or is for the `telegram-mirror` chat. The host log says
+  `card sent as text` with the reason (not for files or the mirror chat).
+- If the bridge answers `error` `invalid_card` or `invalid_text`, the card is
+  not retried: the fallback text is sent once and the reason is logged. The
+  adapter remembers unacked cards in memory only (last 500), so a restart before
+  the answer loses that text.
+
+A question with no options is sent as text (title and question).
+
+### Who receives approvals
+
+Approval cards go to an admin or owner, preferring
 one on the channel the request came from. For them to reach Nanodeck, the
 Nanodeck user needs a role (it exists after its first message):
 
@@ -393,6 +421,7 @@ is defined in `src/modules/telegram-mirror/bridge.ts`.
 | adapter → bridge | `transcript {id, text}` | Voice note transcribed |
 | adapter → bridge | `transcript_error {id, error}` | Voice note not transcribed |
 | adapter → bridge | `agent_message {id, timestamp, text, sessionId?, attachments?: [{id}]}` | Agent reply, split above 32000 characters |
+| adapter → bridge | `agent_message {id, timestamp, sessionId?, card, fallbackText}` | [Card without buttons](#cards-without-buttons) |
 | bridge → adapter | `ack {id}` | `agent_message` stored |
 | adapter → bridge | `choice_request {id, sessionId?, title, question, options: [{label, value}], kind?}` | Card with buttons; `kind` is `approval` or absent |
 | bridge → adapter | `choice_response {id, sessionId?, value}` | Button click |
@@ -402,7 +431,7 @@ is defined in `src/modules/telegram-mirror/bridge.ts`.
 | bridge → adapter | `telegram_notify {id, chatId, title, preview, ts}` | Post a notification on Telegram |
 | adapter → bridge | `telegram_notify_ack {id}` | Notification sent |
 | both | `ping` / `pong` | Heartbeat, in addition to native WebSocket pings |
-| bridge → adapter | `error {code, message, id?}` | Logged; the socket stays open |
+| bridge → adapter | `error {code, message, id?}` | Logged; the socket stays open. A rejected card is resent as text |
 
 `attachment`, `choice`, `card`, `voice` (reserved) and unknown types are ignored. So are
 binary frames. Incoming frames are capped at 64 KiB.
@@ -463,7 +492,7 @@ bash setup/lib/restart.sh
 
 ## Current status
 
-As of 2026-12-24:
+As of 2026-12-27:
 
 - Implemented: text chat, parallel chats (one session per chat), inbound voice
   notes, file attachments, Telegram mirror and notifications, approval buttons, choice
