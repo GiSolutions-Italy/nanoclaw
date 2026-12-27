@@ -10,6 +10,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { findQuestionResponse, markCompleted } from '../db/messages-in.js';
 import { getDeliveryStatus, writeMessageOut } from '../db/messages-out.js';
 import { getSessionRouting, resolveDestinationThread } from '../db/session-routing.js';
+import { findByName } from '../destinations.js';
 import { getCurrentReplyRoute } from '../db/session-state.js';
 import { cardProblems } from './card-parts.js';
 import { registerTools } from './server.js';
@@ -28,7 +29,14 @@ function generateId(): string {
  * except that the bound thread is the last resort where the send tools use
  * none: it is what a per-thread session should stay in.
  */
-function routing() {
+function routing(to?: string) {
+  if (to) {
+    // Explicit channel destination, resolved like send_message's `to`.
+    const dest = findByName(to);
+    if (!dest || !dest.channelType || !dest.platformId) return { error: `Unknown channel destination "${to}"` };
+    const thread = resolveDestinationThread(dest.channelType, dest.platformId, getCurrentReplyRoute());
+    return { channel_type: dest.channelType, platform_id: dest.platformId, thread_id: thread?.threadId ?? null };
+  }
   const session = getSessionRouting();
   const thread =
     session.channel_type && session.platform_id
@@ -187,6 +195,7 @@ export const askUserQuestion: McpToolDefinition = {
           description: 'Options for the user to choose from (string or {label, selectedLabel?, value?})',
         },
         timeout: { type: 'number', description: 'Timeout in seconds (default: 300)' },
+        to: { type: 'string', description: 'Optional channel destination name (e.g. telegram-mg-17971). Defaults to the current conversation.' },
       },
       required: ['title', 'question', 'options'],
     },
@@ -218,7 +227,8 @@ export const askUserQuestion: McpToolDefinition = {
     });
 
     const questionId = generateId();
-    const r = routing();
+    const r = routing(args.to as string | undefined);
+    if ('error' in r) return err(r.error as string);
 
     // Write question card to outbound.db
     await writeMessageOut({
@@ -318,6 +328,7 @@ export const sendCard: McpToolDefinition = {
           description:
             'Plain-text version of the card for channels that render cards as text. Not related to buttons: send_card never renders callback buttons anywhere.',
         },
+        to: { type: 'string', description: 'Optional channel destination name (e.g. telegram-mg-17971). Defaults to the current conversation.' },
       },
       required: ['card'],
     },
@@ -327,7 +338,8 @@ export const sendCard: McpToolDefinition = {
     if (!card) return err('card is required');
 
     const id = generateId();
-    const r = routing();
+    const r = routing(args.to as string | undefined);
+    if ('error' in r) return err(r.error as string);
     const { card: renderable, dropped } = partitionActions(card);
     const problems = cardProblems(renderable);
     if (problems.length > 0) return err(`Card not sent. Fix these and send it again: ${problems.join('; ')}`);
