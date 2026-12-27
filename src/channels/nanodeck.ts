@@ -11,6 +11,7 @@
  *   adapter → bridge  transcript {id, text} | transcript_error {id, error}
  *   adapter → bridge  ack {id}                              (message taken in charge)
  *   adapter → bridge  agent_message {id, timestamp, text, sessionId?, attachments?: [{id}]}
+ *                     a card goes as {id, timestamp, sessionId?, card, fallbackText}
  *   bridge → adapter  ack {id}                              (agent_message stored)
  *   adapter → bridge  mirror_message {id, sessionId, role, text, ts}
  *                     (Telegram mirror, see modules/telegram-mirror/bridge.ts;
@@ -42,6 +43,12 @@
  * nanodeck-voice.ts). `attachment`, `choice`, `card` and `voice` frame types
  * (reserved) and agent output with no text, card or file are ignored with a
  * debug log.
+ *
+ * A card with no buttons (send_card) goes as the `card` of one agent_message
+ * (see nanodeck-cards.ts). It goes as text instead when it breaks the protocol
+ * limits, carries files, is for the `telegram-mirror` chat or does not fit in a
+ * frame. If the bridge rejects it (`invalid_card`, `invalid_text`), its
+ * fallback text is sent once; that memory is lost on restart.
  *
  * Attached files (see nanodeck-attachments.ts) are downloaded before the message
  * is passed on and acked; a failed download leaves it un-acked. The agent's
@@ -108,7 +115,7 @@ import {
   voiceMime,
 } from './nanodeck-voice.js';
 import { downloadAttachments, MAX_ATTACHMENTS, uploadAttachments } from './nanodeck-attachments.js';
-import { cardText, choiceCard, type ChoiceCard } from './nanodeck-cards.js';
+import { cardText, choiceCard, protocolCard, type ChoiceCard, type ProtocolCard } from './nanodeck-cards.js';
 import { DEFAULT_CLAUDE_BIN, DEFAULT_TITLE_MODEL, generateTitle } from './nanodeck-title.js';
 import { resolveQuestionRender } from './question-render-registry.js';
 
@@ -134,6 +141,8 @@ const PHASE3_TYPES = new Set(['attachment', 'choice', 'card', 'voice']);
 
 const SEEN_IDS_MAX = 2000;
 const SENT_CARDS_MAX = 500;
+/** Bridge errors that mean a card was not stored and must not be sent again. */
+const CARD_ERRORS = new Set<unknown>(['invalid_card', 'invalid_text']);
 /** How many Nanodeck chats a card or file with no chat of its own is offered to. */
 const FALLBACK_CHATS_MAX = 5;
 /** Chats of the bridge's own that are not Nanodeck conversations (`voicechat` is not listed in the UI). */
@@ -234,6 +243,30 @@ function extractText(message: OutboundMessage): string | null {
   return cardText(content);
 }
 
+/** At most `max` characters, never ending on half a surrogate pair. */
+const clip = (text: string, max: number): string => text.slice(0, max).replace(/[\uD800-\uDBFF]$/, '');
+
+/**
+ * The frame with as much of the fallback text as the frame size allows, or null
+ * when the card leaves no room for any of it.
+ */
+function fitCardFrame(
+  head: Record<string, unknown>,
+  fallbackText: string,
+): (Record<string, unknown> & { fallbackText: string }) | null {
+  const build = (length: number) => ({ ...head, fallbackText: clip(fallbackText, length) });
+  const fits = (length: number) => Buffer.byteLength(JSON.stringify(build(length))) <= MAX_FRAME_BYTES;
+  let low = 0;
+  let high = Math.min(fallbackText.length, MAX_AGENT_TEXT);
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (fits(mid)) low = mid;
+    else high = mid - 1;
+  }
+  const frame = build(low);
+  return fits(low) && (frame.fallbackText !== '' || fallbackText === '') ? frame : null;
+}
+
 /** Split on paragraph/line/space boundaries where possible so chunks stay under the protocol cap. */
 function chunkText(text: string, max: number): string[] {
   const chunks: string[] = [];
@@ -314,6 +347,9 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
    * restart: a later click is then checked against the stored card instead.
    */
   const cards = new Map<string, { messageId: string; threadId: string | null; values: string[] }>();
+
+  /** Fallback text of cards not yet acked, by frame id (insertion-ordered, capped). */
+  const pendingCards = new Map<string, { text: string; sessionId?: string }>();
 
   /** Nanodeck chats heard from, latest last. */
   const recentChats = new Set<string>();
@@ -446,11 +482,15 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
       case 'pong':
         return;
       case 'ack': // bridge confirming one of our agent_messages or cards
-        if (typeof frame.id === 'string') unplaced.delete(frame.id);
+        if (typeof frame.id === 'string') {
+          unplaced.delete(frame.id);
+          pendingCards.delete(frame.id);
+        }
         return;
       case 'error':
         log.warn('Nanodeck: bridge reported an error', { code: frame.code, message: frame.message, id: frame.id });
         if (frame.code === 'unknown_session' && typeof frame.id === 'string') moveCard(frame.id);
+        if (CARD_ERRORS.has(frame.code) && typeof frame.id === 'string') sendCardAsText(frame.id, frame);
         return;
       case 'user_message':
         await handleUserMessage(frame);
@@ -620,6 +660,45 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
     const sent = cards.get(id);
     if (sent) sent.threadId = next;
     for (const frame of cardFrames(pending.frame, next)) sendOrKeep(frame);
+  }
+
+  /** The bridge rejected a card: send its fallback text, once. */
+  function sendCardAsText(id: string, error: Record<string, unknown>): void {
+    const pending = pendingCards.get(id);
+    if (!pending) return;
+    pendingCards.delete(id);
+    const { text, sessionId } = pending;
+    log.warn('Nanodeck: card rejected, sending its text instead', { id, code: error.code, reason: error.message });
+    if (!text.trim()) return;
+    // The rejected frame was not stored, so its id is still free.
+    sendOrKeep({
+      type: 'agent_message',
+      id,
+      timestamp: new Date().toISOString(),
+      text,
+      ...(sessionId !== undefined && { sessionId }),
+    });
+  }
+
+  /**
+   * Send a card as one agent_message. Returns false, having sent nothing, when
+   * it does not fit in a frame.
+   */
+  function sendCard(
+    id: string,
+    session: { sessionId?: string },
+    card: ProtocolCard,
+    content: Record<string, unknown>,
+  ): boolean {
+    const own = typeof content.fallbackText === 'string' ? content.fallbackText : '';
+    const fallback = own.trim() ? own : (cardText(content) ?? '');
+    const head = { type: 'agent_message', id, timestamp: new Date().toISOString(), ...session, card };
+    const frame = fitCardFrame(head, fallback);
+    if (!frame) return false;
+    if (!sendFrame(frame)) throw new Error('Nanodeck bridge connection lost while sending');
+    pendingCards.set(id, { text: frame.fallbackText, ...session });
+    if (pendingCards.size > SENT_CARDS_MAX) pendingCards.delete(pendingCards.keys().next().value as string);
+    return true;
   }
 
   /** Send a card with buttons; returns the id the host knows this card message by. */
@@ -912,7 +991,13 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
       const files = card ? [] : (message.files ?? []);
       const declared = !card && content && typeof content === 'object' ? content.files : undefined;
       const hasFiles = files.length > 0 || (Array.isArray(declared) && declared.length > 0);
-      if (!card && !hasFiles && (text === null || text.trim() === '')) {
+      // A card with files goes as text, and the mirror chat takes text only.
+      const converted =
+        !card && !hasFiles && threadId !== MIRROR_SESSION_ID && content && typeof content === 'object'
+          ? protocolCard(content)
+          : null;
+      // A card of dividers only has no text, but is still a card.
+      if (!card && !(converted && 'card' in converted) && !hasFiles && (text === null || text.trim() === '')) {
         log.debug('Nanodeck: nothing to send', { kind: message.kind });
         return undefined;
       }
@@ -932,6 +1017,11 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
       const { ids, note } = uploaded;
       const chat = sessionId ?? uploaded.sessionId;
       const session = chat !== null ? { sessionId: chat } : {};
+      if (converted && content) {
+        if ('card' in converted && sendCard(`a-${base}`, session, converted.card, content)) return `a-${base}`;
+        const reason = 'reason' in converted ? converted.reason : 'frame too large';
+        log.info('Nanodeck: card sent as text', { id: `a-${base}`, reason });
+      }
       const parts = replyParts([text?.trim() ? text : '', note].filter(Boolean).join('\n\n'), ids);
       let firstId: string | undefined;
       for (const [i, part] of parts.entries()) {
