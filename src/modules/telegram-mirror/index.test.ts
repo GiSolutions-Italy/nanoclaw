@@ -265,6 +265,28 @@ describe('telegram mirror: Telegram → Nanodeck', () => {
     expect(mirrored()[0]).toMatchObject({ role: 'agent', text: '', attachments: [{ id: 'att-1' }] });
   });
 
+  it('sets reply_to to the id Nanodeck knows the answered message by', async () => {
+    await fromTelegram('123:9', 'domanda');
+    await until(() => mirrored().length === 1);
+    const s = await session();
+    for (const [id, source] of [
+      ['out-tg', '123:9'],
+      ['out-web', 'nd-web1'],
+    ]) {
+      const db = new Database(outboundDbPath('ag-1', s.id));
+      db.prepare(
+        `INSERT INTO messages_out (id, in_reply_to, timestamp, kind, platform_id, channel_type, content)
+         VALUES (?, ?, datetime('now'), 'chat', ?, 'telegram', ?)`,
+      ).run(id, `${source}:ag-1`, CHAT, JSON.stringify({ text: id }));
+      db.close();
+    }
+    await deliverSessionMessages(s);
+    await until(() => mirrored().length === 3);
+    const replies = Object.fromEntries(mirrored().map((f) => [f.text, f.reply_to]));
+    expect(replies['out-tg']).toBe(mirrored()[0]!.id);
+    expect(replies['out-web']).toBe('web1');
+  });
+
   it('does not mirror a reply sent to another chat', async () => {
     await fromTelegram('nd-seed', 'seed');
     await agentReplies('out-1', { text: 'al gruppo' }, 'telegram:-100');

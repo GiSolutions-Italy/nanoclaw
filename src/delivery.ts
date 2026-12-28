@@ -169,6 +169,8 @@ export interface ChannelDeliveryAdapter {
     instance?: string,
     /** Session and outbound row id, unique host-wide and the same on every retry: lets a split reply resume. */
     deliveryId?: string,
+    /** The outbound row's in_reply_to, for channels that tie a reply to its request. */
+    inReplyTo?: string,
   ): Promise<string | undefined>;
   setTyping?(
     channelType: string,
@@ -729,6 +731,7 @@ async function deliverMessage(
     files,
     deliverInstance,
     deliveryId,
+    ...(msg.inReplyTo ? [msg.inReplyTo] : []),
   );
   log.info('Message delivered', {
     id: msg.id,
