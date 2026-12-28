@@ -103,6 +103,16 @@ export async function getRecentConversationSessions(
   );
 }
 
+/** Active sessions of one channel type's chats. */
+export async function getChannelSessions(channelType: string): Promise<Session[]> {
+  return getDb().all<Session>(
+    `SELECT s.* FROM sessions s
+       JOIN messaging_groups mg ON mg.id = s.messaging_group_id
+       WHERE mg.channel_type = ? AND s.status = 'active'`,
+    channelType,
+  );
+}
+
 /** Thread ids of one chat's sessions, most recently active first, at most `limit`. */
 export async function getRecentThreadIds(channelType: string, platformId: string, limit: number): Promise<string[]> {
   const rows = await getDb().all<{ thread_id: string }>(
@@ -243,6 +253,10 @@ export async function getPendingQuestion(questionId: string): Promise<PendingQue
   if (!row) return undefined;
   const { options_json, ...rest } = row;
   return { ...rest, options: JSON.parse(options_json) };
+}
+
+export async function deletePendingQuestionsBySession(sessionId: string): Promise<void> {
+  await getDb().run('DELETE FROM pending_questions WHERE session_id = ?', sessionId);
 }
 
 export async function deletePendingQuestion(questionId: string): Promise<void> {

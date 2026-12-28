@@ -11,7 +11,7 @@ import { findQuestionResponse, markCompleted } from '../db/messages-in.js';
 import { getDeliveryStatus, writeMessageOut } from '../db/messages-out.js';
 import { getSessionRouting, resolveDestinationThread } from '../db/session-routing.js';
 import { findByName } from '../destinations.js';
-import { getCurrentReplyRoute } from '../db/session-state.js';
+import { getCurrentInReplyTo, getCurrentReplyRoute } from '../db/session-state.js';
 import { cardProblems } from './card-parts.js';
 import { registerTools } from './server.js';
 import type { McpToolDefinition } from './types.js';
@@ -233,6 +233,7 @@ export const askUserQuestion: McpToolDefinition = {
     // Write question card to outbound.db
     await writeMessageOut({
       id: questionId,
+      in_reply_to: getCurrentInReplyTo(),
       kind: 'chat-sdk',
       platform_id: r.platform_id,
       channel_type: r.channel_type,
@@ -346,6 +347,7 @@ export const sendCard: McpToolDefinition = {
 
     await writeMessageOut({
       id,
+      in_reply_to: getCurrentInReplyTo(),
       kind: 'chat-sdk',
       platform_id: r.platform_id,
       channel_type: r.channel_type,

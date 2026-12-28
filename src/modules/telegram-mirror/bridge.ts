@@ -12,6 +12,7 @@
  *     text: string,                  // may be empty when there are attachments
  *     ts: number,                    // milliseconds since the epoch
  *     attachments?: [{ id: string }] // uploaded first, to the same sessionId
+ *     reply_to?: string              // agent lines: id of the user message answered
  *   }
  *
  * In the other direction the bridge sends an ordinary `user_message` with
@@ -38,6 +39,10 @@ export interface MirrorMessage {
   files?: OutboundFile[];
   /** Names the reply lists, so one that could not be read is reported. */
   declaredFiles?: string[];
+  /** Agent lines: the id Nanodeck knows the answered message by. */
+  replyTo?: string;
+  /** User lines: the Telegram message id, needed to stop its turn. */
+  sourceId?: string;
 }
 
 /** A message typed on Nanodeck into the mirrored chat. */
