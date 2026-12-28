@@ -11,6 +11,7 @@ This fork (`GiSolutions-Italy/nanoclaw`) adds the following to upstream NanoClaw
 | File attachments, both ways | `src/channels/nanodeck-attachments.ts`, `files` in the post-delivery hook (`src/delivery.ts`) |
 | Buttons and approval cards | `src/channels/nanodeck.ts`, `src/channels/nanodeck-cards.ts` |
 | Model-written chat titles | `src/channels/nanodeck-title.ts` |
+| Stop button and `reply_to` | `src/channels/nanodeck-cancel.ts`, `inReplyTo` passed to channels (`src/delivery.ts`, `src/channels/channel-registry.ts`, `adapter.ts`), two queries in `src/db/sessions.ts`, `in_reply_to` on cards and questions (`container/agent-runner/src/mcp-tools/interactive.ts`) |
 | Telegram mirror module | `src/modules/telegram-mirror/`, one import in `src/modules/index.ts` |
 | Dependencies | `ws`, `@types/ws` (`package.json`, `pnpm-lock.yaml`) |
 | Tests | `src/channels/nanodeck*.test.ts`, `src/modules/telegram-mirror/index.test.ts` |
@@ -301,6 +302,39 @@ Chats are separate sessions, not sealed off from each other: they share the
 agent group's memory files, and recent messages from sibling chats are copied in
 as silent context (NanoClaw's cross-session context).
 
+## Stop button
+
+The adapter declares `hello {capabilities: ["cancel"]}` on every connection. On
+`cancel {sessionId, id}`:
+
+- A message still waiting in the adapter (voice note being transcribed, files
+  downloading, behind one of these) is dropped, never reaching the agent.
+- Otherwise the host marks it failed in the session, so it is not run again,
+  **kills the chat's container** and removes the session's pending questions.
+  The conversation resumes from its stored continuation on the next message,
+  which waits until the old container is gone.
+- Replies, cards and questions of that message not yet sent are discarded.
+- The answer is `cancel_result {sessionId, id, ok}`; a repeated or unknown `id`
+  is `ok: true`.
+
+`ok` is `false` when the adapter cannot promise the agent stopped: the chat has
+no session of its own (a `shared` wiring: stopping it would cut off other
+chats), the container did not exit within 15 s, the message could not be found
+10 s after being passed on, or it was typed on Telegram before a host restart.
+
+Limits:
+
+- In the `telegram-mirror` chat the whole Telegram session is stopped.
+- What the agent already did (commands, files, messages to other channels) stays
+  done, and work it handed to other agents goes on.
+- Admin approvals raised by the turn (`install_packages`, gateway requests) are
+  closed by the bridge but stay pending on the host until they expire, if they
+  do.
+
+`reply_to` (the id of the user message answered) is set on `agent_message`,
+`choice_request` and agent `mirror_message`, from the outbound row's
+`in_reply_to`.
+
 ## Concurrency limit
 
 There is **no limit** on parallel sessions: `NANODECK_MAX_PARALLEL_SESSIONS` is
@@ -423,6 +457,9 @@ is defined in `src/modules/telegram-mirror/bridge.ts`.
 | adapter → bridge | `agent_message {id, timestamp, text, sessionId?, attachments?: [{id}]}` | Agent reply, split above 32000 characters |
 | adapter → bridge | `agent_message {id, timestamp, sessionId?, card, fallbackText}` | [Card without buttons](#cards-without-buttons) |
 | bridge → adapter | `ack {id}` | `agent_message` stored |
+| adapter → bridge | `hello {capabilities: ["cancel"]}` | [Stop button](#stop-button) supported |
+| bridge → adapter | `cancel {sessionId, id}` | Stop the turn of a user message |
+| adapter → bridge | `cancel_result {sessionId, id, ok}` | Stopped, or not guaranteed |
 | adapter → bridge | `choice_request {id, sessionId?, title, question, options: [{label, value}], kind?}` | Card with buttons; `kind` is `approval` or absent |
 | bridge → adapter | `choice_response {id, sessionId?, value}` | Button click |
 | adapter → bridge | `mirror_message {id, sessionId: "telegram-mirror", role, text, ts, attachments?: [{id}]}` | Telegram chat line; `ts` in milliseconds |

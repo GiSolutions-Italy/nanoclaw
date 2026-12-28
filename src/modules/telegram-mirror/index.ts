@@ -49,7 +49,7 @@ const PREFIX = '[Nanodeck]';
 const SEEN_MAX = 2000;
 
 type MirrorSink = { sendMirror(message: MirrorMessage): Promise<boolean> };
-type MirrorFiles = Pick<MirrorMessage, 'files' | 'declaredFiles'>;
+type MirrorExtras = Pick<MirrorMessage, 'files' | 'declaredFiles' | 'replyTo' | 'sourceId'>;
 
 /** The live Nanodeck adapter, or null when the channel is disabled. */
 function sink(): MirrorSink | null {
@@ -82,6 +82,20 @@ function textOf(raw: string): string {
   }
 }
 
+/** Platform ids carry characters (`:`) the protocol's id format does not allow. */
+const mirrorId = (key: string): string => `tg-${createHash('sha256').update(key).digest('hex').slice(0, 32)}`;
+
+const inboundKey = (messagingGroupId: string, messageId: string): string => `in:${messagingGroupId}:${messageId}`;
+
+/** What Nanodeck calls the message an outbound row answers. */
+function replyTo(msg: OutboundMessage, chatId: string): string | undefined {
+  if (!msg.inReplyTo) return undefined;
+  // The router suffixes inbound ids with the agent group.
+  const source = msg.inReplyTo.slice(0, msg.inReplyTo.lastIndexOf(':'));
+  if (!source) return undefined;
+  return source.startsWith(FROM_NANODECK) ? source.slice(FROM_NANODECK.length) : mirrorId(inboundKey(chatId, source));
+}
+
 /** Ids already mirrored (insertion-ordered, capped): one message can pass the gate once per wiring. */
 const seen = new Set<string>();
 
@@ -90,15 +104,14 @@ async function send(
   role: MirrorMessage['role'],
   text: string,
   ts: number,
-  files?: MirrorFiles,
+  extras?: MirrorExtras,
 ): Promise<void> {
   const target = sink();
   if (!target || seen.has(key)) return;
   seen.add(key);
   if (seen.size > SEEN_MAX) seen.delete(seen.values().next().value as string);
-  // Platform ids carry characters (`:`) the protocol's id format does not allow.
-  const id = `tg-${createHash('sha256').update(key).digest('hex').slice(0, 32)}`;
-  if (!(await target.sendMirror({ id, role, text, ts, ...files }))) {
+  const id = mirrorId(key);
+  if (!(await target.sendMirror({ id, role, text, ts, ...extras }))) {
     log.warn('Telegram mirror: Nanodeck not connected, message not mirrored', { id, role });
   }
 }
@@ -108,7 +121,9 @@ async function mirrorInbound({ event, mg }: EngagementGateInput): Promise<void> 
   const text = textOf(event.message.content);
   if (!text || (await mirrorChat())?.id !== mg.id) return;
   const ts = Date.parse(event.message.timestamp);
-  await send(`in:${mg.id}:${event.message.id}`, 'user', text, Number.isNaN(ts) ? Date.now() : ts);
+  await send(inboundKey(mg.id, event.message.id), 'user', text, Number.isNaN(ts) ? Date.now() : ts, {
+    sourceId: event.message.id,
+  });
 }
 
 /** The file names an outbound message lists. */
@@ -126,7 +141,7 @@ async function mirrorOutbound(
   platformId: string,
   session: Session,
   text: string,
-  files: MirrorFiles,
+  files: MirrorExtras,
 ): Promise<void> {
   const chat = await mirrorChat();
   if (chat?.platform_id !== platformId) return;
@@ -135,7 +150,11 @@ async function mirrorOutbound(
     const origin = await getMessagingGroup(session.messaging_group_id);
     if (origin?.channel_type === CHANNEL && origin.platform_id === platformId) return;
   }
-  await send(`out:${session.id}:${msg.id}`, 'agent', text, Date.now(), files);
+  const answered = replyTo(msg, chat.id);
+  await send(`out:${session.id}:${msg.id}`, 'agent', text, Date.now(), {
+    ...files,
+    ...(answered && { replyTo: answered }),
+  });
 }
 
 const failed = (direction: string) => (err: unknown) => log.warn('Telegram mirror failed', { direction, err });

@@ -10,8 +10,12 @@
  *                     files add {attachments: [{id, name, mime, size, path}], text_is_placeholder?}
  *   adapter → bridge  transcript {id, text} | transcript_error {id, error}
  *   adapter → bridge  ack {id}                              (message taken in charge)
- *   adapter → bridge  agent_message {id, timestamp, text, sessionId?, attachments?: [{id}]}
- *                     a card goes as {id, timestamp, sessionId?, card, fallbackText}
+ *   adapter → bridge  hello {capabilities: ['cancel']}      (first frame of every connection)
+ *   bridge → adapter  cancel {sessionId, id}                (stop the turn of user message `id`)
+ *   adapter → bridge  cancel_result {sessionId, id, ok}
+ *   adapter → bridge  agent_message {id, timestamp, text, sessionId?, attachments?: [{id}], reply_to?}
+ *                     a card goes as {id, timestamp, sessionId?, card, fallbackText, reply_to?}
+ *                     (choice_request and agent mirror_message carry reply_to too)
  *   bridge → adapter  ack {id}                              (agent_message stored)
  *   adapter → bridge  mirror_message {id, sessionId, role, text, ts}
  *                     (Telegram mirror, see modules/telegram-mirror/bridge.ts;
@@ -70,6 +74,11 @@
  * call on the host, outside the chat's agent session, one at a time. If it fails
  * nothing is sent and the bridge keeps its own truncated title.
  *
+ * Stop button (see nanodeck-cancel.ts): a `cancel` kills the chat's container,
+ * after closing the message so nothing runs it again. A message still waiting
+ * here is dropped. Replies to a cancelled message that had not gone out yet are
+ * not sent.
+ *
  * Reliability:
  *  - Reconnects with exponential backoff (+ jitter); the counter resets once a
  *    connection has stayed up for `stableMs`, so a bridge that keeps kicking us
@@ -114,6 +123,7 @@ import {
   voiceFileName,
   voiceMime,
 } from './nanodeck-voice.js';
+import { stopTurn, type StopTurn } from './nanodeck-cancel.js';
 import { downloadAttachments, MAX_ATTACHMENTS, uploadAttachments } from './nanodeck-attachments.js';
 import { cardText, choiceCard, protocolCard, type ChoiceCard, type ProtocolCard } from './nanodeck-cards.js';
 import { DEFAULT_CLAUDE_BIN, DEFAULT_TITLE_MODEL, generateTitle } from './nanodeck-title.js';
@@ -196,6 +206,10 @@ export interface NanodeckOptions {
   claudeBin?: string;
   titleModel?: string;
   titleTimeoutMs?: number;
+  /** Stops a running turn. Without it the `cancel` capability is not declared. */
+  stopTurn?: StopTurn;
+  /** How long a `cancel` waits for a message the host is still routing. */
+  cancelWaitMs?: number;
 }
 
 const setting = (key: string): string | undefined => (process.env[key] ?? envValue(key))?.trim() || undefined;
@@ -300,6 +314,7 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
   const claudeBin = opts.claudeBin ?? DEFAULT_CLAUDE_BIN;
   const titleModel = opts.titleModel ?? DEFAULT_TITLE_MODEL;
   const titleTimeoutMs = opts.titleTimeoutMs ?? 60_000;
+  const cancelWaitMs = opts.cancelWaitMs ?? 10_000;
   // Host only: the URL may embed credentials, the token never leaves the header.
   const bridgeHost = new URL(opts.url).host;
 
@@ -319,6 +334,12 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
   const chats = new Map<string, Promise<void>>();
   /** Ids queued behind a voice note, not yet accepted by the host. */
   const queued = new Set<string>();
+  /** Queued messages being handed to the host right now. */
+  const handing = new Map<string, Promise<void>>();
+  /** Outcome of each cancelled message id (insertion-ordered, capped). */
+  const cancels = new Map<string, Promise<boolean>>();
+  /** Telegram message id behind each mirrored user line (insertion-ordered, capped). */
+  const mirrorSources = new Map<string, string>();
   /** Transcript frames waiting for the link to come back. */
   const unsent: Record<string, unknown>[] = [];
   let abort = new AbortController();
@@ -349,7 +370,7 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
   const cards = new Map<string, { messageId: string; threadId: string | null; values: string[] }>();
 
   /** Fallback text of cards not yet acked, by frame id (insertion-ordered, capped). */
-  const pendingCards = new Map<string, { text: string; sessionId?: string }>();
+  const pendingCards = new Map<string, { text: string; sessionId?: string; reply_to?: string }>();
 
   /** Nanodeck chats heard from, latest last. */
   const recentChats = new Set<string>();
@@ -415,6 +436,8 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
       openedAt = Date.now();
       lastSeen = openedAt;
       log.info('Nanodeck: connected', { host: bridgeHost });
+      // Capabilities last as long as the connection that declared them.
+      if (opts.stopTurn) sendFrame({ type: 'hello', capabilities: ['cancel'] });
       for (const frame of unsent.splice(0)) sendOrKeep(frame);
       heartbeatTimer = setInterval(() => {
         if (Date.now() - lastSeen > heartbeatMs * 2.5) {
@@ -492,6 +515,9 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
         if (frame.code === 'unknown_session' && typeof frame.id === 'string') moveCard(frame.id);
         if (CARD_ERRORS.has(frame.code) && typeof frame.id === 'string') sendCardAsText(frame.id, frame);
         return;
+      case 'cancel':
+        handleCancel(frame);
+        return;
       case 'user_message':
         await handleUserMessage(frame);
         return;
@@ -512,6 +538,59 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
           log.debug('Nanodeck: ignoring unknown frame type', { type: typeof type === 'string' ? type : typeof type });
         }
     }
+  }
+
+  /** The user message id an inbound id (suffixed with the agent group by the router) stands for. */
+  function requestId(inReplyTo: string | null | undefined): string | undefined {
+    const id = inReplyTo?.slice(0, inReplyTo.lastIndexOf(':'));
+    return id && ID_RE.test(id) ? id : undefined;
+  }
+
+  /** Whether the turn answering `id` was stopped, so what it wrote must not go out. */
+  const wasCancelled = async (id: string | undefined): Promise<boolean> =>
+    id !== undefined && ((await cancels.get(id)) ?? false);
+
+  async function stop(id: string, sessionId: string | null): Promise<boolean> {
+    // Still waiting here: forward() and handleVoice() drop it when its turn comes.
+    if (queued.has(id) && !handing.has(id)) return true;
+    await handing.get(id);
+    const mirrored = sessionId === MIRROR_SESSION_ID;
+    let messageId: string | undefined = id;
+    if (mirrored) {
+      if (id.startsWith('tg-')) messageId = mirrorSources.get(id);
+      else if (!id.startsWith('nd-')) messageId = `nd-${id}`;
+    }
+    // A Telegram line from before a restart: it cannot be told apart, so no promise.
+    if (messageId === undefined || !opts.stopTurn) return false;
+    return opts.stopTurn({
+      channelType: mirrored ? 'telegram' : 'nanodeck',
+      ...(!mirrored && { threadId: sessionId }),
+      messageId,
+      // Only a message handed over in this run can still be on its way into the session.
+      waitMs: seen.has(id) ? cancelWaitMs : 0,
+    });
+  }
+
+  function handleCancel(frame: Record<string, unknown>): void {
+    const { id, sessionId } = frame;
+    if (typeof id !== 'string' || !ID_RE.test(id)) {
+      log.debug('Nanodeck: dropping invalid cancel');
+      return;
+    }
+    const chat = typeof sessionId === 'string' && ID_RE.test(sessionId) ? sessionId : null;
+    let outcome = cancels.get(id);
+    if (!outcome) {
+      outcome = stop(id, chat).catch((err) => {
+        log.error('Nanodeck: cancel failed', { id, err });
+        return false;
+      });
+      cancels.set(id, outcome);
+      if (cancels.size > SEEN_IDS_MAX) cancels.delete(cancels.keys().next().value as string);
+    }
+    const result = outcome;
+    void result.then((ok) => sendFrame({ type: 'cancel_result', ...(chat !== null && { sessionId: chat }), id, ok }));
+    // Held in chat order: a message sent after the Stop reaches the host only once the old turn is gone.
+    inChatOrder(chat, async () => void (await result));
   }
 
   /** Queued apart from the frame loop; never touches the host or the chat's session. */
@@ -667,7 +746,7 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
     const pending = pendingCards.get(id);
     if (!pending) return;
     pendingCards.delete(id);
-    const { text, sessionId } = pending;
+    const { text, ...route } = pending;
     log.warn('Nanodeck: card rejected, sending its text instead', { id, code: error.code, reason: error.message });
     if (!text.trim()) return;
     // The rejected frame was not stored, so its id is still free.
@@ -676,7 +755,7 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
       id,
       timestamp: new Date().toISOString(),
       text,
-      ...(sessionId !== undefined && { sessionId }),
+      ...route,
     });
   }
 
@@ -686,7 +765,7 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
    */
   function sendCard(
     id: string,
-    session: { sessionId?: string },
+    session: { sessionId?: string; reply_to?: string },
     card: ProtocolCard,
     content: Record<string, unknown>,
   ): boolean {
@@ -702,9 +781,14 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
   }
 
   /** Send a card with buttons; returns the id the host knows this card message by. */
-  async function sendChoice(threadId: string | null, card: ChoiceCard, deliveryId: string): Promise<string> {
+  async function sendChoice(
+    threadId: string | null,
+    card: ChoiceCard,
+    deliveryId: string,
+    replyTo: string | undefined,
+  ): Promise<string> {
     const { questionId, ...body } = card;
-    const frame = { type: 'choice_request', id: questionId, ...body };
+    const frame = { type: 'choice_request', id: questionId, ...body, ...(replyTo && { reply_to: replyTo }) };
     let session = threadId !== null && ID_RE.test(threadId) ? threadId : null;
     let frames: Record<string, unknown>[];
     if (session === null && card.kind === 'approval') {
@@ -760,7 +844,8 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
       remember(id);
       sendFrame({ type: 'ack', id });
       const { signal } = abort;
-      inChatOrder(threadId, () => handleVoice(id, threadId, timestamp, frame, signal));
+      queued.add(id);
+      inChatOrder(threadId, () => handleVoice(id, threadId, timestamp, frame, signal).finally(() => queued.delete(id)));
       return;
     }
 
@@ -768,7 +853,7 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
     const forward = async () => {
       try {
         const content = files ? await withAttachments(body, files, signal) : { text: body };
-        await forwardToHost(id, threadId, timestamp, content);
+        await handOver(id, threadId, timestamp, content);
       } catch (err) {
         // Not acked, not remembered: the bridge keeps it queued and resends on reconnect.
         log.error('Nanodeck: inbound message not delivered; leaving it un-acked', { id, err });
@@ -781,6 +866,26 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
     if (!files && threadId !== MIRROR_SESSION_ID && !chats.has(threadId ?? '')) return forward();
     queued.add(id);
     inChatOrder(threadId, () => forward().finally(() => queued.delete(id)));
+  }
+
+  /** forwardToHost, unless the message was cancelled while it waited. */
+  async function handOver(
+    id: string,
+    threadId: string | null,
+    timestamp: string,
+    content: Record<string, unknown>,
+  ): Promise<void> {
+    if (cancels.has(id)) return;
+    const forwarding = forwardToHost(id, threadId, timestamp, content);
+    handing.set(
+      id,
+      forwarding.catch(() => undefined),
+    );
+    try {
+      await forwarding;
+    } finally {
+      handing.delete(id);
+    }
   }
 
   async function withAttachments(text: string, refs: unknown[], signal: AbortSignal): Promise<Record<string, unknown>> {
@@ -878,7 +983,7 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
         : audio
           ? '[voice: transcription failed, listen to the attached file]'
           : '[voice: the audio could not be retrieved]';
-    await forwardToHost(id, threadId, timestamp, { text, ...(attachments && { attachments }) });
+    await handOver(id, threadId, timestamp, { text, ...(attachments && { attachments }) });
   }
 
   function isConnected(): boolean {
@@ -903,8 +1008,14 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
     return parts;
   }
 
-  async function mirrorNow({ id, role, text, ts, files, declaredFiles }: MirrorMessage): Promise<boolean> {
+  async function mirrorNow(message: MirrorMessage): Promise<boolean> {
+    const { id, role, text, ts, files, declaredFiles, replyTo, sourceId } = message;
+    if (await wasCancelled(replyTo)) return true;
     if (!isConnected()) return false;
+    if (sourceId !== undefined) {
+      mirrorSources.set(id, sourceId);
+      if (mirrorSources.size > SEEN_IDS_MAX) mirrorSources.delete(mirrorSources.keys().next().value as string);
+    }
     const { ids, note } = await uploadAttachments(files ?? [], declaredFiles, [MIRROR_SESSION_ID], uploadAccess());
     return replyParts([text, note].filter(Boolean).join('\n\n'), ids).every((part, i) =>
       sendFrame({
@@ -913,6 +1024,7 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
         sessionId: MIRROR_SESSION_ID,
         role,
         ts,
+        ...(replyTo !== undefined && { reply_to: replyTo }),
         ...part,
       }),
     );
@@ -983,6 +1095,11 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
 
     async deliver(platformId, threadId, message: OutboundMessage): Promise<string | undefined> {
       if (platformId !== PLATFORM_ID) return undefined;
+      const replyTo = requestId(message.inReplyTo);
+      if (await wasCancelled(replyTo)) {
+        log.info('Nanodeck: not sending the output of a cancelled turn', { replyTo });
+        return undefined;
+      }
       const content = message.content as Record<string, unknown> | null;
       const card = content && typeof content === 'object' ? choiceCard(content) : null;
       // Same rule as the Chat SDK bridge: a request that needs its own presentation is never shown without it.
@@ -1008,7 +1125,7 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
 
       // Stable per delivery: a retried delivery reuses the ids and the bridge de-duplicates.
       const base = (message.deliveryId ?? randomUUID()).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 54) || randomUUID();
-      if (card) return sendChoice(threadId, card, base);
+      if (card) return sendChoice(threadId, card, base, replyTo);
       // Non-bridge thread ids (e.g. the host's `system:` namespace) are not chat ids.
       const sessionId = threadId !== null && ID_RE.test(threadId) ? threadId : null;
       // Scheduled tasks and other conversations name no chat: text may go without one, a file may not.
@@ -1016,7 +1133,7 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
       const uploaded = await uploadAttachments(files, declared, chats, uploadAccess());
       const { ids, note } = uploaded;
       const chat = sessionId ?? uploaded.sessionId;
-      const session = chat !== null ? { sessionId: chat } : {};
+      const session = { ...(chat !== null && { sessionId: chat }), ...(replyTo && { reply_to: replyTo }) };
       if (converted && content) {
         if ('card' in converted && sendCard(`a-${base}`, session, converted.card, content)) return `a-${base}`;
         const reason = 'reason' in converted ? converted.reason : 'frame too large';
@@ -1044,7 +1161,7 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
 registerChannelAdapter('nanodeck', {
   factory: () => {
     const cfg = resolveNanodeckConfig();
-    return cfg ? createNanodeckAdapter({ ...cfg, ...resolveVoiceConfig(), ...resolveTitleConfig() }) : null;
+    return cfg ? createNanodeckAdapter({ ...cfg, ...resolveVoiceConfig(), ...resolveTitleConfig(), stopTurn }) : null;
   },
   defaults: NANODECK_DEFAULTS,
 });

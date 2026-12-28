@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import { closeSessionDb, getInboundDb, getOutboundDb, initTestSessionDb } from '../mailbox/sqlite/connection.js';
 import { getUndeliveredMessages } from '../db/messages-out.js';
 import { findQuestionResponse } from '../db/messages-in.js';
+import { setCurrentReplyRoute } from '../db/session-state.js';
 import { askUserQuestion, LINK_ACTION_SCHEMA, MAX_CARD_QUESTION_LENGTH, sendCard } from './interactive.js';
 
 beforeEach(() => initTestSessionDb());
@@ -61,6 +62,23 @@ describe('ask_user_question length', () => {
     controller.abort();
     await waiting;
     expect(JSON.parse(getUndeliveredMessages()[0].content).question).toBe(question);
+  });
+});
+
+describe('in_reply_to on cards and questions', () => {
+  it('stamps the message being answered, which channels report as reply_to', async () => {
+    setCurrentReplyRoute({ inReplyTo: 'm1:ag', channelType: null, platformId: null, threadId: null });
+    seedBoundThread('slack', 'C-fixture', null);
+    await sendCard.handler({ card: { title: 'T', description: 'D' } });
+    const controller = new AbortController();
+    const waiting = askUserQuestion.handler(
+      { title: 'T', question: 'Q', options: ['yes'] },
+      { signal: controller.signal },
+    );
+    while (getUndeliveredMessages().length < 2) await Bun.sleep(1);
+    controller.abort();
+    await waiting;
+    expect(getUndeliveredMessages().map((m) => m.in_reply_to)).toEqual(['m1:ag', 'm1:ag']);
   });
 });
 

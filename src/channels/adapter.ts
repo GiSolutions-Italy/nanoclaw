@@ -119,6 +119,8 @@ export interface OutboundMessage {
   files?: OutboundFile[]; // file attachments from the session outbox
   /** Unique host-wide (session and outbound row id), the same on every retry of this message. */
   deliveryId?: string;
+  /** Id of the inbound message (as the session stores it) this one answers, when the agent says. */
+  inReplyTo?: string | null;
 }
 
 /** Discovered conversation info (from syncConversations). */
