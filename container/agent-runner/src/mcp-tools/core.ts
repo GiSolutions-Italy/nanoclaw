@@ -11,8 +11,8 @@ import path from 'path';
 
 import { findByName, getAllDestinations } from '../destinations.js';
 import { getMessageIdBySeq, getRoutingBySeq, writeMessageOut } from '../db/messages-out.js';
-import { getCurrentInReplyTo, getCurrentReplyRoute } from '../db/session-state.js';
-import { resolveDestinationThread } from '../db/session-routing.js';
+import { getCurrentInReplyTo, getCurrentReplyRoute, type ReplyRoute } from '../db/session-state.js';
+import { resolveDestinationThread, resolveReplyTo } from '../db/session-routing.js';
 import { registerTools } from './server.js';
 import type { McpToolDefinition } from './types.js';
 
@@ -44,24 +44,35 @@ function destinationList(): string {
  * A channel destination is threaded like the poll loop's explicit deliveries:
  * the thread of the message being answered (the published reply stamp) when it
  * came from that channel, else that channel's latest inbound thread. An agent
- * destination never carries a thread.
+ * destination never carries a thread. A `reply_to` message from the same channel
+ * takes the stamp's place.
  */
 function resolveRouting(
   to: string,
+  reply: ReplyRoute | null,
 ): { channel_type: string; platform_id: string; thread_id: string | null; resolvedName: string } | { error: string } {
   const dest = findByName(to);
   if (!dest) return { error: `Unknown destination "${to}". Known: ${destinationList()}` };
   if (dest.type === 'channel') {
+    const origin =
+      reply && reply.channelType === dest.channelType && reply.platformId === dest.platformId
+        ? reply
+        : getCurrentReplyRoute();
     return {
       channel_type: dest.channelType!,
       platform_id: dest.platformId!,
-      thread_id:
-        resolveDestinationThread(dest.channelType!, dest.platformId!, getCurrentReplyRoute())?.threadId ?? null,
+      thread_id: resolveDestinationThread(dest.channelType!, dest.platformId!, origin)?.threadId ?? null,
       resolvedName: to,
     };
   }
   return { channel_type: 'agent', platform_id: dest.agentGroupId!, thread_id: null, resolvedName: to };
 }
+
+const REPLY_TO_SCHEMA = {
+  type: 'integer',
+  description:
+    'Optional: the `id` of the incoming <message> you are answering. Pass it when more than one request is open, or when answering one from an earlier turn.',
+};
 
 export const sendMessage: McpToolDefinition = {
   tool: {
@@ -75,6 +86,7 @@ export const sendMessage: McpToolDefinition = {
           description: 'Destination name (e.g., "family", "worker-1").',
         },
         text: { type: 'string', description: 'Message content' },
+        reply_to: REPLY_TO_SCHEMA,
       },
       required: ['to', 'text'],
     },
@@ -85,13 +97,14 @@ export const sendMessage: McpToolDefinition = {
     if (!to) return err(`to is required. Options: ${destinationList()}`);
     if (!text) return err('text is required');
 
-    const routing = resolveRouting(to);
+    const reply = resolveReplyTo(args.reply_to);
+    const routing = resolveRouting(to, reply);
     if ('error' in routing) return err(routing.error);
 
     const id = generateId();
     const seq = await writeMessageOut({
       id,
-      in_reply_to: getCurrentInReplyTo(),
+      in_reply_to: reply?.inReplyTo ?? getCurrentInReplyTo(),
       kind: 'chat',
       platform_id: routing.platform_id,
       channel_type: routing.channel_type,
@@ -115,6 +128,7 @@ export const sendFile: McpToolDefinition = {
         path: { type: 'string', description: 'File path (relative to /workspace/agent/ or absolute)' },
         text: { type: 'string', description: 'Optional accompanying message' },
         filename: { type: 'string', description: 'Display name (default: basename of path)' },
+        reply_to: REPLY_TO_SCHEMA,
       },
       required: ['to', 'path'],
     },
@@ -125,7 +139,8 @@ export const sendFile: McpToolDefinition = {
     if (!to) return err(`to is required. Options: ${destinationList()}`);
     if (!filePath) return err('path is required');
 
-    const routing = resolveRouting(to);
+    const reply = resolveReplyTo(args.reply_to);
+    const routing = resolveRouting(to, reply);
     if ('error' in routing) return err(routing.error);
 
     const resolvedPath = path.isAbsolute(filePath) ? filePath : path.resolve('/workspace/agent', filePath);
@@ -140,7 +155,7 @@ export const sendFile: McpToolDefinition = {
 
     await writeMessageOut({
       id,
-      in_reply_to: getCurrentInReplyTo(),
+      in_reply_to: reply?.inReplyTo ?? getCurrentInReplyTo(),
       kind: 'chat',
       platform_id: routing.platform_id,
       channel_type: routing.channel_type,

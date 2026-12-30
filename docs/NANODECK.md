@@ -333,7 +333,8 @@ Limits:
 
 `reply_to` (the id of the user message answered) is set on `agent_message`,
 `choice_request` and agent `mirror_message`, from the outbound row's
-`in_reply_to`.
+`in_reply_to`. It is left out when that names an agent-to-agent message
+(`a2a-…`), which is no user message.
 
 ## Concurrency limit
 

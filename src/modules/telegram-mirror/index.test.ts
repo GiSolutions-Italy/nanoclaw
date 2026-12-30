@@ -272,19 +272,21 @@ describe('telegram mirror: Telegram → Nanodeck', () => {
     for (const [id, source] of [
       ['out-tg', '123:9'],
       ['out-web', 'nd-web1'],
+      ['out-a2a', 'a2a-1798-abc123'],
     ]) {
       const db = new Database(outboundDbPath('ag-1', s.id));
       db.prepare(
         `INSERT INTO messages_out (id, in_reply_to, timestamp, kind, platform_id, channel_type, content)
          VALUES (?, ?, datetime('now'), 'chat', ?, 'telegram', ?)`,
-      ).run(id, `${source}:ag-1`, CHAT, JSON.stringify({ text: id }));
+      ).run(id, source.startsWith('a2a-') ? source : `${source}:ag-1`, CHAT, JSON.stringify({ text: id }));
       db.close();
     }
     await deliverSessionMessages(s);
-    await until(() => mirrored().length === 3);
+    await until(() => mirrored().length === 4);
     const replies = Object.fromEntries(mirrored().map((f) => [f.text, f.reply_to]));
     expect(replies['out-tg']).toBe(mirrored()[0]!.id);
     expect(replies['out-web']).toBe('web1');
+    expect(replies['out-a2a']).toBeUndefined();
   });
 
   it('does not mirror a reply sent to another chat', async () => {

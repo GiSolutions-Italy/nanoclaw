@@ -137,6 +137,10 @@ function buildDestinationsSection(mode: SessionMode): string {
   );
   lines.push('');
   lines.push(
+    'To answer one specific incoming message, add `reply_to="ID"` to the block (`<message to="name" reply_to="12">…</message>`) or pass `reply_to` to `send_message` / `send_file`. ID is the `id` attribute of the message you are answering (not its `reply_to` attribute). Always do this when more than one request is open or you are answering one from an earlier turn: it is what takes your answer back to the conversation that asked.',
+  );
+  lines.push('');
+  lines.push(
     'The `send_message` MCP tool is the same delivery, available mid-turn. Always pass its explicit `to` destination. It is handy for a quick acknowledgment ("on it") before a slow tool call, but your answer still has to be sent after it. Each `send_message` call and each final-response `<message>` block lands as its own message in the conversation, so they read as a sequence rather than as one combined reply.',
   );
   lines.push('');

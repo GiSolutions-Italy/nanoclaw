@@ -486,7 +486,7 @@ The central DB session row creation is the serialization point. No provider sess
 
 ### Output Delivery
 
-NanoClaw does not stream tokens to users. The provider's query interface yields complete results, but a result's text is not delivered as-is: the agent-runner parses it for `<message to="name">...</message>` blocks (`dispatchResultText` in poll-loop.ts) and writes one messages_out row per block, addressed to that destination with its thread context resolved per destination. Everything outside a block — including `<internal>...</internal>` — is scratchpad: logged, never sent. A block naming an unknown destination is dropped into the scratchpad log.
+NanoClaw does not stream tokens to users. The provider's query interface yields complete results, but a result's text is not delivered as-is: the agent-runner parses it for `<message to="name">...</message>` blocks (`dispatchResultText` in poll-loop.ts) and writes one messages_out row per block, addressed to that destination with its thread context resolved per destination. Everything outside a block — including `<internal>...</internal>` — is scratchpad: logged, never sent. A block naming an unknown destination is dropped into the scratchpad log. A block may add `reply_to="ID"` (the `id` of an incoming message) to say which request it answers; `send_message` and `send_file` take the same parameter (see [agent-runner-details.md](agent-runner-details.md#reply_to)).
 
 If a turn ends with text that was not delivered, the agent-runner pushes a one-time `<system>` nudge into the live turn. That covers a result with text but no valid block, a block that was never delivered (unknown destination, or missed by the stream), and unwrapped final text after a `send_message` send or a reaction: a tool send does not settle the turn by itself, because it may be only an "on it". When something already went out that turn, the nudge quotes it and the agent either answers `<internal>done</internal>` or sends only what is missing; otherwise it asks the agent to re-wrap its response. A block in the retry that exactly repeats a message the nudged turn already sent is not sent again. A block to another agent does not count as the reply, unless it goes back to the agent whose message woke the turn. The exception is a non-retryable error result (e.g. a billing error) with no envelope, which is delivered as an error notice instead of being dropped as scratchpad. Mid-turn interim updates go out through the `send_message` MCP tool; the final-text envelope parsing is how a turn's reply reaches the user. The host delivers complete messages_out rows to channels.
 
@@ -895,7 +895,7 @@ MCP tools write to the container's own `outbound.db`. Anything that needs a chan
 
 | Tool | What it does |
 |------|-------------|
-| `send_message` | Resolve `to` (destination name) → routing, write `messages_out` row, `kind: 'chat'`. Omit `to` to reply in place. Also the agent-to-agent path: a `to` naming an `agent`-type destination. |
+| `send_message` | Resolve `to` (destination name) → routing, write `messages_out` row, `kind: 'chat'`. Optional `reply_to` names the incoming message being answered. Omit `to` to reply in place. Also the agent-to-agent path: a `to` naming an `agent`-type destination. |
 | `send_file` | Copy file to `outbox/{msg_id}/`, write `messages_out` (`kind: 'chat'`) with filenames, same `to` resolution |
 | `send_card` | Write `messages_out`, `kind: 'chat-sdk'`, content `{ type: 'card', … }` |
 | `ask_user_question` | Write `messages_out` (`kind: 'chat-sdk'`, `type: 'ask_question'`). Hold tool call open, poll `inbound.db` for the response matching `questionId`. Return selection as tool result. |
@@ -955,7 +955,7 @@ Pre-scripts: if a task message has a `script` field, run it first. If `wakeAgent
 
 ### Agent-to-Agent Messaging
 
-**Outbound:** Agent calls `send_message(to="<agent-name>")` where the named destination is of type `agent` → agent-runner writes messages_out with `channel_type: 'agent'`, `platform_id` = target agent group ID. Host validates permissions and writes to the target session's `inbound.db` (recording `source_session_id` so the reply routes back to this exact session).
+**Outbound:** Agent calls `send_message(to="<agent-name>")` where the named destination is of type `agent` → agent-runner writes messages_out with `channel_type: 'agent'`, `platform_id` = target agent group ID. Host validates permissions and writes to the target session's `inbound.db` (recording `source_session_id` so the reply routes back to this exact session). The reply's `in_reply_to` (set by `reply_to`, else by the runner) picks that session; only a reply with no `in_reply_to` falls back to the session that last wrote.
 
 **Inbound:** Messages from other agents arrive as normal `chat` messages_in rows. The content includes `sender` and `senderId` (e.g., `"senderId": "agent:pr-admin"`). No special formatting — the agent sees it as a chat message.
 

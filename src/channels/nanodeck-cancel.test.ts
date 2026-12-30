@@ -94,6 +94,17 @@ describe('nanodeck cancel protocol', () => {
     await new Promise<void>((r) => wss.close(() => r()));
   });
 
+  it.each([
+    ['m1:ag-1', 'm1'],
+    ['m1', 'm1'],
+    ['a2a-1798-abc123', undefined],
+  ])('turns in_reply_to %s into reply_to %s', async (inReplyTo, expected) => {
+    await start();
+    await reply(inReplyTo);
+    await frame('agent_message');
+    expect(of('agent_message')[0]!.reply_to).toBe(expected);
+  });
+
   it('declares the capability first on every connection', async () => {
     await start();
     await frame('hello');

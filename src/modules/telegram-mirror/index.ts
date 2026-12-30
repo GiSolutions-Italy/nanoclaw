@@ -89,9 +89,11 @@ const inboundKey = (messagingGroupId: string, messageId: string): string => `in:
 
 /** What Nanodeck calls the message an outbound row answers. */
 function replyTo(msg: OutboundMessage, chatId: string): string | undefined {
-  if (!msg.inReplyTo) return undefined;
+  // An agent-to-agent id names no user message.
+  if (!msg.inReplyTo || msg.inReplyTo.startsWith('a2a-')) return undefined;
   // The router suffixes inbound ids with the agent group.
-  const source = msg.inReplyTo.slice(0, msg.inReplyTo.lastIndexOf(':'));
+  const colon = msg.inReplyTo.lastIndexOf(':');
+  const source = colon === -1 ? msg.inReplyTo : msg.inReplyTo.slice(0, colon);
   if (!source) return undefined;
   return source.startsWith(FROM_NANODECK) ? source.slice(FROM_NANODECK.length) : mirrorId(inboundKey(chatId, source));
 }

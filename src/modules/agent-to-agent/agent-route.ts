@@ -155,22 +155,23 @@ export interface RoutableAgentMessage {
  * Three layers, highest-fidelity first:
  *
  * 1. **Direct return-path** (in_reply_to lookup): if the message is a reply
- *    (`in_reply_to` set), open the source agent's inbound DB and read the
+ *    (`in_reply_to` set — the message the agent named with `reply_to`, else the
+ *    one the container stamped), open the source agent's inbound DB and read the
  *    triggering row's `source_session_id`. That column was stamped when the
  *    original outbound was routed — it's the session that started the
  *    conversation, and replies should land there even when the target has
  *    multiple active sessions.
  *
- * 2. **Peer-affinity fallback**: if (1) misses (in_reply_to is null or the
- *    referenced row isn't an a2a inbound), look up the most recent a2a
+ * 2. **Peer-affinity fallback**: only when in_reply_to is null, look up the most recent a2a
  *    inbound *from the target agent group* in source's inbound and use its
  *    `source_session_id`. The intuition: the last time this peer talked to
  *    me, which target session was driving? Route the reply there, since
  *    that's the session most plausibly in active conversation.
  *
- * 3. **Newest active session**: legacy heuristic. Used when no prior a2a
- *    has been recorded with `source_session_id` (e.g. fresh installs,
- *    pre-migration data).
+ * 3. **Newest active session**: legacy heuristic. Used when neither applies:
+ *    the replied-to row has no `source_session_id`, no prior a2a recorded one
+ *    (e.g. fresh installs, pre-migration data), or the origin session is not
+ *    an active session of the target.
  */
 async function resolveTargetSession(
   msg: RoutableAgentMessage,
@@ -178,17 +179,12 @@ async function resolveTargetSession(
   targetAgentGroupId: string,
 ): Promise<Session> {
   const originSessionId = await withExistingMailboxSession(sourceSession.agent_group_id, sourceSession.id, (srcDb) => {
-    let origin: string | null = null;
-    if (msg.in_reply_to) {
-      origin = srcDb.getInboundSourceSessionId(msg.in_reply_to);
-    }
-    if (!origin) {
-      // Peer-affinity fallback — covers the case where the container's
-      // outbound write didn't carry in_reply_to (e.g. legacy MCP send_message
-      // path, container running pre-fix code).
-      origin = srcDb.getMostRecentPeerSourceSessionId(targetAgentGroupId);
-    }
-    return origin;
+    // A named request is never swapped for the last peer's conversation.
+    if (msg.in_reply_to) return srcDb.getInboundSourceSessionId(msg.in_reply_to);
+    // Peer-affinity fallback — covers the case where the container's
+    // outbound write didn't carry in_reply_to (e.g. legacy MCP send_message
+    // path, container running pre-fix code).
+    return srcDb.getMostRecentPeerSourceSessionId(targetAgentGroupId);
   });
   if (originSessionId) {
     const candidate = await getSession(originSessionId);
