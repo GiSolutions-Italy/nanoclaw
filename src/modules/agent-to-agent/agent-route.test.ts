@@ -331,6 +331,35 @@ describe('routeAgentMessage return-path', () => {
     expect(s2Rows).toHaveLength(0);
   });
 
+  async function send(from: Session, to: string, text: string, inReplyTo: string | null = null): Promise<void> {
+    await routeAgentMessage(
+      { id: `msg-${text}`, platform_id: to, content: JSON.stringify({ text }), in_reply_to: inReplyTo },
+      from,
+    );
+  }
+  const texts = (sessionId: string): string[] => readInbound(A, sessionId).map((r) => JSON.parse(r.content).text);
+
+  it('two requests from two sessions, answered in reverse order, each reach their own', async () => {
+    await send(S1, B, 'first');
+    await send(S2, B, 'second');
+    const [first, second] = readInbound(B, SB.id).map((r) => r.id);
+
+    await send(SB, A, 'second-done', second);
+    await send(SB, A, 'first-done', first);
+
+    expect(texts(S1.id)).toEqual(['first-done']);
+    expect(texts(S2.id)).toEqual(['second-done']);
+  });
+
+  it('a set in_reply_to never falls back to the last peer conversation', async () => {
+    // The older session wrote last, so peer affinity would pick it.
+    await send(S1, B, 'ask');
+    await send(SB, A, 'unrelated', 'no-such-row');
+
+    expect(texts(S1.id)).toEqual([]);
+    expect(texts(S2.id)).toEqual(['unrelated']);
+  });
+
   it('stale origin fallback: closed origin session falls through to newest active', async () => {
     // A.S1 sends to B, establishing source_session_id = S1.id on B's inbound.
     await routeAgentMessage(

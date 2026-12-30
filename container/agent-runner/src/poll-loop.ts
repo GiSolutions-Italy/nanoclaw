@@ -8,7 +8,7 @@ import {
 } from './db/messages-in.js';
 import { getUndeliveredMessages, writeMessageOut, type MessageOutRow } from './db/messages-out.js';
 import { clearStaleProcessingAcks } from './db/container-state.js';
-import { resolveDestinationThread } from './db/session-routing.js';
+import { resolveDestinationThread, resolveReplyTo } from './db/session-routing.js';
 import { touchHeartbeat } from './heartbeat.js';
 import { getAgentMailbox } from './mailbox/index.js';
 import {
@@ -17,6 +17,7 @@ import {
   migrateLegacyContinuation,
   setContinuation,
   setCurrentReplyRoute,
+  type ReplyRoute,
 } from './db/session-state.js';
 import {
   formatMessages,
@@ -877,6 +878,15 @@ interface ResultDispatchCounts {
  */
 const INTERNAL_SPAN_RE = /<internal\b[\s\S]*?<\/internal>/gi;
 /**
+ * A `<message to="name">body</message>` block, with an optional `reply_to="ID"`
+ * on either side of `to`. Groups: reply_to (1 or 3), to (2), body (4). A new
+ * instance per scan, since the flag makes it stateful.
+ */
+function messageBlockRe(): RegExp {
+  return /<message(?:\s+reply_to="([^"]*)")?\s+to="([^"]+)"(?:\s+reply_to="([^"]*)")?\s*>([\s\S]*?)<\/message>/g;
+}
+
+/**
  * Deliver complete <message to="...">...</message> blocks found in a mid-turn
  * assistant text segment. The SDK's final result carries only the last
  * assistant text, so a wrapped reply composed before a trailing tool call
@@ -935,13 +945,13 @@ export async function deliverMidTurnBlocks(
   // door always treated it.
   const segStartSeq = turnStartSeq === undefined ? 0 : maxOutboundSeq();
   const visible = settled.replace(INTERNAL_SPAN_RE, '');
-  const MESSAGE_RE = /<message\s+to="([^"]+)"\s*>([\s\S]*?)<\/message>/g;
+  const MESSAGE_RE = messageBlockRe();
   let match: RegExpExecArray | null;
   let delivered = 0;
   let replied = 0;
   while ((match = MESSAGE_RE.exec(visible)) !== null) {
-    const toName = match[1];
-    const rawBody = match[2];
+    const toName = match[2];
+    const rawBody = match[4];
     const body = stripHarnessTagArtifacts(rawBody.trim());
     const dest = findByName(toName);
     if (!dest) continue;
@@ -951,6 +961,7 @@ export async function deliverMidTurnBlocks(
       log(`Mid-turn <message to="${toName}"> empty after sanitization — skipped`);
       continue;
     }
+    const reply = resolveReplyTo(match[1] ?? match[3]);
     // Cross-segment echo guard (live-captured shape, SDK battery s03): after
     // a tool call the model often re-emits the ALREADY-SENT block verbatim as
     // its final text. That final text streams as its own text event, so
@@ -960,15 +971,15 @@ export async function deliverMidTurnBlocks(
     // segStartSeq]: identical body, same destination, written this turn by an
     // earlier segment ⇒ echo, skip. No in-process content ledger; cross-turn
     // repeats are out of the window and deliver normally.
-    if (turnStartSeq !== undefined && wasWrittenInSeqWindow(dest, body, turnStartSeq, segStartSeq)) {
+    if (turnStartSeq !== undefined && wasWrittenInSeqWindow(dest, body, turnStartSeq, segStartSeq, reply?.inReplyTo)) {
       log(`Mid-turn <message to="${toName}"> is a verbatim repeat of a message already sent this turn — skipped`);
       continue;
     }
-    if (wasWrittenInWindow(dest, body, nudgedWindow)) {
+    if (wasWrittenInWindow(dest, body, nudgedWindow, reply?.inReplyTo)) {
       log(`Mid-turn <message to="${toName}"> repeats a message the nudged turn already sent — skipped`);
       continue;
     }
-    await sendToDestination(dest, body, routing);
+    await sendToDestination(dest, body, routing, reply);
     delivered++;
     if (answersBatch(dest, routing)) replied++;
     log(`Mid-turn delivery: <message to="${toName}"> (${body.length} chars)`);
@@ -1136,9 +1147,16 @@ function clipCodePoints(text: string, max: number): string {
  * door's cross-segment echo guard. Content equality is exact: the door writes
  * `JSON.stringify({ text: body })` after the same trim/sanitize pipeline, so
  * a true door-written duplicate always matches; a body differing by even one
- * character is a different message and delivers.
+ * character is a different message and delivers. So does the same body
+ * answering a different `reply_to` message (`inReplyTo`, when a block names one).
  */
-function wasWrittenInSeqWindow(dest: DestinationEntry, body: string, afterSeq: number, uptoSeq: number): boolean {
+function wasWrittenInSeqWindow(
+  dest: DestinationEntry,
+  body: string,
+  afterSeq: number,
+  uptoSeq: number,
+  inReplyTo?: string,
+): boolean {
   if (uptoSeq <= afterSeq) return false;
   const platformId = dest.type === 'channel' ? dest.platformId! : dest.agentGroupId!;
   const channelType = dest.type === 'channel' ? dest.channelType! : 'agent';
@@ -1147,7 +1165,10 @@ function wasWrittenInSeqWindow(dest: DestinationEntry, body: string, afterSeq: n
   // delivery, and the write surfaces any real DB breakage loudly.
   return chatRowsInWindow(afterSeq, uptoSeq).some(
     (message) =>
-      message.platform_id === platformId && message.channel_type === channelType && message.content === content,
+      message.platform_id === platformId &&
+      message.channel_type === channelType &&
+      message.content === content &&
+      (!inReplyTo || message.in_reply_to === inReplyTo),
   );
 }
 
@@ -1155,12 +1176,18 @@ function wasWrittenInSeqWindow(dest: DestinationEntry, body: string, afterSeq: n
  * Did the nudged turn already send this body to this destination? Compares
  * trimmed text, since a tool send keeps the whitespace a block loses.
  */
-function wasWrittenInWindow(dest: DestinationEntry, body: string, window: SeqWindow | undefined): boolean {
+function wasWrittenInWindow(
+  dest: DestinationEntry,
+  body: string,
+  window: SeqWindow | undefined,
+  inReplyTo?: string,
+): boolean {
   if (!window) return false;
   const platformId = dest.type === 'channel' ? dest.platformId! : dest.agentGroupId!;
   const channelType = dest.type === 'channel' ? dest.channelType! : 'agent';
   return chatRowsInWindow(window.after, window.upto).some((message) => {
     if (message.platform_id !== platformId || message.channel_type !== channelType) return false;
+    if (inReplyTo && message.in_reply_to !== inReplyTo) return false;
     try {
       const content = JSON.parse(message.content) as { text?: unknown; operation?: unknown };
       return content.operation === undefined && typeof content.text === 'string' && content.text.trim() === body;
@@ -1182,7 +1209,7 @@ export async function dispatchResultText(
   // never reaches the user (the closing stripInternalTags pass removed it from
   // the scratchpad already), so nudge/scratchpad semantics are unchanged.
   text = text.replace(INTERNAL_SPAN_RE, '');
-  const MESSAGE_RE = /<message\s+to="([^"]+)"\s*>([\s\S]*?)<\/message>/g;
+  const MESSAGE_RE = messageBlockRe();
 
   let match: RegExpExecArray | null;
   // Blocks delivered mid-turn count toward this turn's sent total — a final
@@ -1203,8 +1230,8 @@ export async function dispatchResultText(
     if (match.index > lastIndex) {
       scratchpadParts.push(text.slice(lastIndex, match.index));
     }
-    const toName = match[1];
-    const body = stripHarnessTagArtifacts(match[2].trim());
+    const toName = match[2];
+    const body = stripHarnessTagArtifacts(match[4].trim());
     lastIndex = MESSAGE_RE.lastIndex;
 
     // One-door delivery in task sessions: only the send_message tool delivers.
@@ -1236,6 +1263,7 @@ export async function dispatchResultText(
       scratchpadParts.push(`[not delivered — empty after sanitization; to="${toName}"]`);
       continue;
     }
+    const reply = resolveReplyTo(match[1] ?? match[3]);
     // One content door: with a mid-turn delivery provider the result door
     // never sends. A deliverable block here is either a repeat of a mid-turn
     // delivery (keep it out of the scratchpad so it does not read as an
@@ -1246,8 +1274,8 @@ export async function dispatchResultText(
     if (options?.suppressDelivery) {
       // Exact match, so a streamed delegation can't hide an unstreamed answer.
       const repeat =
-        wasWrittenInWindow(dest, body, options.nudgedWindow) ||
-        wasWrittenInSeqWindow(dest, body, options.turnStartSeq, maxOutboundSeq());
+        wasWrittenInWindow(dest, body, options.nudgedWindow, reply?.inReplyTo) ||
+        wasWrittenInSeqWindow(dest, body, options.turnStartSeq, maxOutboundSeq(), reply?.inReplyTo);
       if (repeat) {
         log(`<message to="${toName}"> in final result after a same-turn delivery — repeat, result door does not send`);
       } else {
@@ -1257,11 +1285,11 @@ export async function dispatchResultText(
       }
       continue;
     }
-    if (wasWrittenInWindow(dest, body, options?.nudgedWindow)) {
+    if (wasWrittenInWindow(dest, body, options?.nudgedWindow, reply?.inReplyTo)) {
       log(`<message to="${toName}"> repeats a message the nudged turn already sent — not sent again`);
       continue;
     }
-    await sendToDestination(dest, body, routing);
+    await sendToDestination(dest, body, routing, reply);
     sent++;
     if (answersBatch(dest, routing)) replied++;
   }
@@ -1333,8 +1361,8 @@ export async function autoAppendTaskLog(text: string): Promise<void> {
   // raw XML — replace each with its inner text, marked undelivered, so the
   // log stays readable prose.
   const prose = text.replace(
-    /<message\s+to="([^"]+)"\s*>([\s\S]*?)<\/message>/g,
-    (_m, to: string, body: string) => `[undelivered → ${to}] ${body.trim()}`,
+    messageBlockRe(),
+    (_m, _before, to: string, _after, body: string) => `[undelivered → ${to}] ${body.trim()}`,
   );
   const line = stripInternalTags(prose).replace(/\s+/g, ' ').trim().slice(0, 500);
   if (!line) return;
@@ -1346,7 +1374,12 @@ export async function autoAppendTaskLog(text: string): Promise<void> {
   log('Task run log auto-appended from final text');
 }
 
-async function sendToDestination(dest: DestinationEntry, body: string, routing: RoutingContext): Promise<void> {
+async function sendToDestination(
+  dest: DestinationEntry,
+  body: string,
+  routing: RoutingContext,
+  reply: ReplyRoute | null,
+): Promise<void> {
   const platformId = dest.type === 'channel' ? dest.platformId! : dest.agentGroupId!;
   const channelType = dest.type === 'channel' ? dest.channelType! : 'agent';
   // Thread per destination: the batch's own thread when the destination is the
@@ -1354,10 +1387,12 @@ async function sendToDestination(dest: DestinationEntry, body: string, routing: 
   // agent-shared sessions different destinations have different thread
   // contexts — stamping routing.threadId on every send would put one channel's
   // thread onto another.
-  const destRouting = resolveDestinationThread(channelType, platformId, routing);
+  // A `reply_to` message from this destination takes the batch's place.
+  const origin = reply && reply.channelType === channelType && reply.platformId === platformId ? reply : routing;
+  const destRouting = resolveDestinationThread(channelType, platformId, origin);
   await writeMessageOut({
     id: generateId(),
-    in_reply_to: destRouting?.inReplyTo ?? routing.inReplyTo,
+    in_reply_to: reply?.inReplyTo ?? destRouting?.inReplyTo ?? routing.inReplyTo,
     kind: 'chat',
     platform_id: platformId,
     channel_type: channelType,

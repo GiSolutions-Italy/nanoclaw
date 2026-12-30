@@ -585,6 +585,7 @@ written by the host) resolves the name to routing fields.
     text: string,    // message content (required)
     to: string,      // destination name (e.g. "family", "worker-1") (required —
                      // the agent always addresses a destination explicitly)
+    reply_to?: integer, // `id` of the incoming message being answered
   }
 }
 ```
@@ -600,6 +601,17 @@ every session that isn't per-thread. An agent destination always gets a null `th
 then writes a `messages_out` row with `kind: 'chat'` and content `{ text }`, and returns the new
 `seq` as the message id.
 
+##### reply_to
+
+`send_message`, `send_file` and the `<message to="name" reply_to="ID">` block can name the
+message they answer. `ID` is the `id` attribute of an incoming `<message>` (the inbound `seq`),
+from this batch or an earlier turn. `resolveReplyTo` (`db/session-routing.ts`) maps it to the
+`messages_in` row, whose id becomes the outbound `in_reply_to`, replacing the reply stamp; a
+channel send to that message's chat also uses its thread. For an agent destination the host
+then delivers to the session that sent that message (`resolveTargetSession`,
+`src/modules/agent-to-agent/agent-route.ts`). An id that names no incoming chat message is
+logged and ignored.
+
 #### send_file
 
 Send a file to a named destination (same destination model as `send_message`).
@@ -612,6 +624,7 @@ Send a file to a named destination (same destination model as `send_message`).
     to: string,            // destination name (required)
     text?: string,         // optional accompanying message
     filename?: string,     // display name (default: basename of path)
+    reply_to?: integer,    // as in send_message
   }
 }
 ```

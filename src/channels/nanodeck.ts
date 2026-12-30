@@ -545,8 +545,11 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
 
   /** The user message id an inbound id (suffixed with the agent group by the router) stands for. */
   function requestId(inReplyTo: string | null | undefined): string | undefined {
-    const id = inReplyTo?.slice(0, inReplyTo.lastIndexOf(':'));
-    return id && ID_RE.test(id) ? id : undefined;
+    // An agent-to-agent id names no user message.
+    if (!inReplyTo || inReplyTo.startsWith('a2a-')) return undefined;
+    const colon = inReplyTo.lastIndexOf(':');
+    const id = colon === -1 ? inReplyTo : inReplyTo.slice(0, colon);
+    return ID_RE.test(id) ? id : undefined;
   }
 
   /** Whether the turn answering `id` was stopped, so what it wrote must not go out. */

@@ -56,6 +56,32 @@ export function resolveDestinationThread(
   return null;
 }
 
+/**
+ * The route of the incoming message an agent names in `reply_to`: the `id` of a
+ * `<message>` block (the inbound seq), looked up in this session's inbound, so
+ * a message from an earlier turn works too. Null when `ref` is absent or names
+ * no incoming chat message (the latter is logged): the send then behaves as if
+ * no `reply_to` had been given.
+ */
+export function resolveReplyTo(ref: unknown): ReplyRoute | null {
+  if (ref === undefined || ref === null || ref === '') return null;
+  const digits = /^#?(\d+)$/.exec(String(ref).trim())?.[1];
+  const mailbox = getAgentMailbox().operations;
+  const id = digits ? mailbox.getMessageIdBySeq(Number(digits)) : null;
+  const row = id ? mailbox.getMessageIn(id) : undefined;
+  // The seq check rejects an outbound seq; session-echo copies are not addressable.
+  if (
+    !row ||
+    row.sequence !== Number(digits) ||
+    (row.kind !== 'chat' && row.kind !== 'chat-sdk') ||
+    row.channelType === 'session-echo'
+  ) {
+    console.error(`[session-routing] reply_to "${String(ref)}" is not an incoming message of this session — ignored`);
+    return null;
+  }
+  return { inReplyTo: row.id, channelType: row.channelType, platformId: row.platformId, threadId: row.threadId };
+}
+
 const TASK_THREAD_PREFIX = 'system:tasks:';
 
 /** The task id encoded in this isolated task session's canonical thread id. */
