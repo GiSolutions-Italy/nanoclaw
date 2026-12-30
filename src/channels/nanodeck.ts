@@ -205,6 +205,8 @@ export interface NanodeckOptions {
   /** Claude Code CLI used for chat titles, and the model it is asked for. */
   claudeBin?: string;
   titleModel?: string;
+  /** Subscription token for the title CLI; without it the CLI uses the host's own login. */
+  titleOauthToken?: string;
   titleTimeoutMs?: number;
   /** Stops a running turn. Without it the `cancel` capability is not declared. */
   stopTurn?: StopTurn;
@@ -223,9 +225,10 @@ export function resolveVoiceConfig(): { transcribeScript: string; voiceRetention
   };
 }
 
-/** Chat title settings (env or `.env`). No credentials: the CLI uses the host's own login. */
-export function resolveTitleConfig(): { claudeBin: string; titleModel: string } {
+/** Chat title settings (env or `.env`). */
+export function resolveTitleConfig(): { claudeBin: string; titleModel: string; titleOauthToken?: string } {
   return {
+    titleOauthToken: setting('CLAUDE_CODE_OAUTH_TOKEN'),
     claudeBin: setting('NANODECK_CLAUDE_BIN') ?? DEFAULT_CLAUDE_BIN,
     titleModel: setting('NANODECK_TITLE_MODEL') ?? DEFAULT_TITLE_MODEL,
   };
@@ -609,6 +612,7 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
         const title = await generateTitle({
           bin: claudeBin,
           model: titleModel,
+          oauthToken: opts.titleOauthToken,
           text,
           timeoutMs: titleTimeoutMs,
           signal,

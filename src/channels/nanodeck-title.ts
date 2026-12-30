@@ -40,6 +40,7 @@ export function cleanTitle(reply: string): string {
 export function generateTitle(opts: {
   bin: string;
   model: string;
+  oauthToken?: string;
   text: string;
   timeoutMs: number;
   signal: AbortSignal;
@@ -65,6 +66,7 @@ export function generateTitle(opts: {
   ];
   const env = { ...process.env };
   delete env.NANODECK_ADAPTER_TOKEN;
+  if (opts.oauthToken) env.CLAUDE_CODE_OAUTH_TOKEN = opts.oauthToken;
   return new Promise((resolve, reject) => {
     const child = execFile(
       opts.bin,
