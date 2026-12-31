@@ -223,12 +223,35 @@ describe('nanodeck attachments: sending', () => {
     expect(sent('agent_message')[0]).not.toHaveProperty('attachments');
   });
 
-  it('names what cannot be uploaded at all: type, unreadable file', async () => {
-    await deliver({ text: 'x', files: ['a.zip', 'sparito.png'] }, [file('a.zip')]);
+  it.each([
+    ['dati.json', 'application/json'],
+    ['DATI.JSON', 'application/json'],
+    ['archivio è.zip', 'application/octet-stream'],
+    ['Makefile', 'application/octet-stream'],
+    ['a.constructor', 'application/octet-stream'],
+  ])('uploads %s as %s', async (name, mime) => {
+    await deliver({ text: 'Ecco', files: [name] }, [file(name)]);
+    await until(() => sent('agent_message').length === 1);
+    expect(uploads[0].headers).toMatchObject({ 'content-type': mime, 'x-file-name': encodeURIComponent(name) });
+    expect(sent('agent_message')[0]).toMatchObject({ text: 'Ecco', attachments: [{ id: 'att-1' }] });
+  });
+
+  it('keeps the note when a bridge refuses an unknown format', async () => {
+    uploadStatus = 415;
+    await deliver({ text: 'Ecco', files: ['a.zip'] }, [file('a.zip')]);
+    await until(() => sent('agent_message').length === 1);
+    expect(uploads).toHaveLength(1);
+    expect(sent('agent_message')[0].text).toBe('Ecco\n\n⚠️ File non allegato: a.zip (formato non supportato)');
+    expect(sent('agent_message')[0]).not.toHaveProperty('attachments');
+  });
+
+  it('names what cannot be uploaded at all: empty, too large, unreadable file', async () => {
+    const huge = { filename: 'enorme.zip', data: Buffer.alloc(100 * 1024 * 1024 + 1) };
+    await deliver({ text: 'x', files: ['vuoto', 'enorme.zip', 'sparito.png'] }, [file('vuoto', ''), huge]);
     await until(() => sent('agent_message').length === 1);
     expect(uploads).toEqual([]);
     expect(sent('agent_message')[0].text).toBe(
-      'x\n\n⚠️ File non allegato: a.zip (formato non supportato)\n⚠️ File non allegato: sparito.png (file non leggibile)',
+      'x\n\n⚠️ File non allegato: vuoto (file vuoto)\n⚠️ File non allegato: enorme.zip (file troppo grande)\n⚠️ File non allegato: sparito.png (file non leggibile)',
     );
   });
 

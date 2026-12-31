@@ -16,7 +16,10 @@ const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024;
 const MAX_NAME_BYTES = 200;
 const DOWNLOAD_PATH_RE = /^\/attachments\/[A-Za-z0-9_-]{1,64}$/;
 
-/** The types the bridge accepts, by extension. */
+/**
+ * Content type by extension. Any other file goes as application/octet-stream:
+ * the bridge decides what it accepts.
+ */
 const MIME_BY_EXTENSION: Record<string, string> = {
   png: 'image/png',
   jpg: 'image/jpeg',
@@ -38,6 +41,7 @@ const MIME_BY_EXTENSION: Record<string, string> = {
   md: 'text/markdown',
   markdown: 'text/markdown',
   csv: 'text/csv',
+  json: 'application/json',
 };
 
 export interface BridgeAccess {
@@ -149,8 +153,9 @@ const UPLOAD_REFUSALS: Record<number, string> = {
 };
 
 async function upload(file: OutboundFile, sessionId: string, access: BridgeAccess): Promise<string> {
-  const mime = MIME_BY_EXTENSION[path.extname(file.filename).slice(1).toLowerCase()];
-  if (!mime) throw new NotAttached('formato non supportato');
+  const ext = path.extname(file.filename).slice(1).toLowerCase();
+  // Own keys only: an extension such as `.constructor` is just unknown.
+  const mime = Object.hasOwn(MIME_BY_EXTENSION, ext) ? MIME_BY_EXTENSION[ext] : 'application/octet-stream';
   if (file.data.length === 0) throw new NotAttached('file vuoto');
   if (file.data.length > MAX_ATTACHMENT_BYTES) throw new NotAttached('file troppo grande');
   const url = bridgeUrl(access.wsUrl, '/attachments');
