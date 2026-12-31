@@ -494,14 +494,18 @@ session inbox; the agent sees `/workspace/inbox/<message>/<file>`. With
 `POST /attachments?sessionId=<chat>`, then referenced by id in `agent_message`,
 or in `mirror_message` for replies in the Telegram chat.
 
+- Files of any format are uploaded. `Content-Type` follows the extension for
+  images, audio, PDF, text, Markdown, CSV and JSON; any other extension, or none,
+  is sent as `application/octet-stream`. The bridge decides what it accepts: one
+  that answers 415 leaves the file named in the text, as below.
 - The bridge ties every file to a chat. A message with files that names none
   (scheduled task, or sent from a conversation on another channel) goes to the
   latest Nanodeck chat known, then to older ones if the bridge has deleted it,
   and last to the `telegram-mirror` chat (same order as
   [approval cards](#approval-cards-without-a-chat)). A reply that does name a
   chat is never moved to another one.
-- A file that is not attached (type not accepted by the bridge, too large, upload
-  failed, unreadable) is named in the text: `⚠️ File non allegato: …`.
+- A file that is not attached (type not accepted by the bridge, empty, too large,
+  upload failed, unreadable) is named in the text: `⚠️ File non allegato: …`.
   It is not retried.
 - More than 5 files are spread over several messages.
 - Files the user sends **from Telegram** are not mirrored.
