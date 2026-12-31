@@ -635,10 +635,19 @@ Implementation:
 3. Copy the file into that outbox directory
 4. Write a `messages_out` row (`kind: 'chat'`) with content `{ text, files: [filename] }`
 
-`send_card` and `ask_user_question` go to the chat the session is bound to (`session_routing`), threaded like
-`send_message` / `send_file`: `resolveDestinationThread` with the published reply stamp — the
-thread of the message being answered, else the chat's latest `messages_in` thread. The bound
-`thread_id` is the last resort, when that yields no thread (a per-thread session stays in it).
+`send_card` and `ask_user_question` take an optional `to` (a channel destination name) and pick the
+chat in this order:
+
+1. `to`, when given. An unknown name is an error.
+2. The chat of the message being answered (the published reply stamp), when it is a channel chat:
+   both routing fields set, and `channel_type` neither `agent` nor `session-echo`.
+3. The chat the session is bound to (`session_routing`).
+4. Otherwise the tool returns an error asking for `to`, and writes nothing.
+
+The card is threaded like `send_message` / `send_file`: `resolveDestinationThread` with the reply
+stamp — the thread of the message being answered, else the chat's latest `messages_in` thread.
+Without `to`, when the chosen chat is the session's own, the bound `thread_id` is the last resort if
+that yields no thread (a per-thread session stays in it). It is never used for another chat.
 
 #### send_card
 
