@@ -10,6 +10,7 @@ beforeEach(() => initTestSessionDb());
 afterEach(() => closeSessionDb());
 
 describe('ask_user_question cancellation', () => {
+  beforeEach(() => seedBoundThread('slack', 'C-fixture', null));
   const args = { title: 'Fixture', question: 'Choose', options: ['yes', 'no'] };
   it('does not publish a question for an already cancelled request', async () => {
     const controller = new AbortController();
@@ -43,6 +44,7 @@ describe('ask_user_question cancellation', () => {
 });
 
 describe('ask_user_question length', () => {
+  beforeEach(() => seedBoundThread('slack', 'C-fixture', null));
   it('refuses a title plus question too long for a card without publishing it', async () => {
     const question = 'x'.repeat(MAX_CARD_QUESTION_LENGTH);
     const result = await askUserQuestion.handler({ title: 'Fixture', question, options: ['yes'] });
@@ -95,6 +97,7 @@ async function postedQuestionId(): Promise<string> {
 }
 
 describe('ask_user_question — card the host could not post', () => {
+  beforeEach(() => seedBoundThread('slack', 'C-fixture', null));
   const args = { title: 'Fixture', question: 'Choose', options: ['yes', 'no'] };
 
   it('returns an error once the host gives up on the card, instead of waiting out the timeout', async () => {
@@ -135,6 +138,7 @@ describe('ask_user_question — card the host could not post', () => {
 });
 
 describe('send_card', () => {
+  beforeEach(() => seedBoundThread('slack', 'C-fixture', null));
   it('tells the agent when callback actions will be dropped', async () => {
     const result = await sendCard.handler({
       card: {
@@ -618,5 +622,108 @@ describe('ask_user_question / send_card — thread of the chat being answered', 
     seedBoundThread('slack', 'C123', 'T-bound');
 
     expect(await sendBoth()).toEqual(['T-bound', 'T-bound']);
+  });
+});
+
+// ── Chat a card goes to ──
+
+function seedDestination(name: string, channelType: string, platformId: string): void {
+  getInboundDb()
+    .prepare(
+      `INSERT INTO destinations (name, display_name, type, channel_type, platform_id, agent_group_id)
+       VALUES (?, ?, 'channel', ?, ?, NULL)`,
+    )
+    .run(name, name, channelType, platformId);
+}
+
+/** A message being answered from `channelType`, as the poll loop publishes it. */
+function answering(channelType: string, platformId: string, threadId: string | null = null): void {
+  seedInbound('in-answered', channelType, platformId, threadId);
+  publishReplyRoute({ inReplyTo: 'in-answered', channelType, platformId, threadId });
+}
+
+const chatTools = [
+  ['ask_user_question', askUserQuestion, { title: 'T', question: 'Q?', options: ['yes'] }],
+  ['send_card', sendCard, { card: { title: 'Info' } }],
+] as const;
+
+describe.each(chatTools)('%s — chat the card goes to', (_, tool, args) => {
+  /** Run the tool up to its row (a question is then cancelled) and return the row's route. */
+  async function postedRoute(extra: Record<string, unknown> = {}) {
+    const controller = new AbortController();
+    const pending = tool.handler({ ...args, ...extra }, { signal: controller.signal });
+    while (!getUndeliveredMessages().length) await Bun.sleep(1);
+    controller.abort();
+    await pending;
+    const [row] = getUndeliveredMessages();
+    return { channel_type: row.channel_type, platform_id: row.platform_id, thread_id: row.thread_id };
+  }
+
+  async function expectRefusal(extra: Record<string, unknown>, reason: string) {
+    const result = await tool.handler({ ...args, ...extra });
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain(reason);
+    expect(getUndeliveredMessages()).toHaveLength(0);
+  }
+
+  it.each([
+    ['nanodeck', 'deck-1', 'telegram', 'tg-1'],
+    ['telegram', 'tg-1', 'nanodeck', 'deck-1'],
+  ])('session bound to %s: answers in the other chat the message came from', async (bound, boundId, from, fromId) => {
+    seedBoundThread(bound, boundId, 'T-bound');
+    answering(from, fromId, 'T-answered');
+
+    expect(await postedRoute()).toEqual({ channel_type: from, platform_id: fromId, thread_id: 'T-answered' });
+  });
+
+  it('never carries the bound thread into another chat', async () => {
+    seedBoundThread('nanodeck', 'deck-1', 'T-bound');
+    answering('telegram', 'tg-1');
+
+    expect(await postedRoute()).toEqual({ channel_type: 'telegram', platform_id: 'tg-1', thread_id: null });
+  });
+
+  it('answers in the chat of the message when the session is bound to none', async () => {
+    answering('telegram', 'tg-1');
+
+    expect(await postedRoute()).toEqual({ channel_type: 'telegram', platform_id: 'tg-1', thread_id: null });
+  });
+
+  it('posts to an explicit `to` even when the message came from another chat', async () => {
+    seedBoundThread('nanodeck', 'deck-1', 'T-bound');
+    seedDestination('family', 'slack', 'C123');
+    answering('telegram', 'tg-1', 'T-answered');
+
+    expect(await postedRoute({ to: 'family' })).toEqual({
+      channel_type: 'slack',
+      platform_id: 'C123',
+      thread_id: null,
+    });
+  });
+
+  it('refuses an unknown `to` without writing anything', async () => {
+    seedBoundThread('nanodeck', 'deck-1', null);
+    answering('telegram', 'tg-1');
+
+    await expectRefusal({ to: 'nowhere' }, 'Unknown channel destination "nowhere"');
+  });
+
+  describe.each(['agent', 'session-echo'])('message from %s', (channelType) => {
+    it("posts in the session's chat", async () => {
+      seedBoundThread('nanodeck', 'deck-1', 'T-bound');
+      answering(channelType, 'other-1');
+
+      expect(await postedRoute()).toEqual({ channel_type: 'nanodeck', platform_id: 'deck-1', thread_id: 'T-bound' });
+    });
+
+    it('asks for `to` when the session has no chat', async () => {
+      answering(channelType, 'other-1');
+
+      await expectRefusal({}, 'Pass `to`');
+    });
+  });
+
+  it('asks for `to` when there is neither a message being answered nor a session chat', async () => {
+    await expectRefusal({}, 'Pass `to`');
   });
 });

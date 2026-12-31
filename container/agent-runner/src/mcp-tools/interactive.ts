@@ -25,24 +25,40 @@ function generateId(): string {
 }
 
 /**
+ * The chat a card goes to. With `to`, that destination. Without it, the channel
+ * chat of the message being answered (an agent-shared session stays bound to one
+ * chat while it serves several), else the chat the session is bound to, else an
+ * error: the host drops a row with no chat.
+ *
  * Cards thread like send_message / send_file (see resolveDestinationThread),
- * except that the bound thread is the last resort where the send tools use
- * none: it is what a per-thread session should stay in.
+ * except that in the session's own chat the bound thread is the last resort
+ * where the send tools use none: it is what a per-thread session should stay
+ * in. It never applies to another chat.
  */
 function routing(to?: string) {
+  const reply = getCurrentReplyRoute();
   if (to) {
     // Explicit channel destination, resolved like send_message's `to`.
     const dest = findByName(to);
     if (!dest || !dest.channelType || !dest.platformId) return { error: `Unknown channel destination "${to}"` };
-    const thread = resolveDestinationThread(dest.channelType, dest.platformId, getCurrentReplyRoute());
+    const thread = resolveDestinationThread(dest.channelType, dest.platformId, reply);
     return { channel_type: dest.channelType, platform_id: dest.platformId, thread_id: thread?.threadId ?? null };
   }
   const session = getSessionRouting();
-  const thread =
-    session.channel_type && session.platform_id
-      ? resolveDestinationThread(session.channel_type, session.platform_id, getCurrentReplyRoute())
+  // `agent` and `session-echo` routes are not chats a user can see a card in.
+  const answered =
+    reply?.channelType && reply.platformId && reply.channelType !== 'agent' && reply.channelType !== 'session-echo'
+      ? { channel_type: reply.channelType, platform_id: reply.platformId }
       : null;
-  return { ...session, thread_id: thread?.threadId ?? session.thread_id };
+  const channelType = answered?.channel_type ?? session.channel_type;
+  const platformId = answered?.platform_id ?? session.platform_id;
+  if (!channelType || !platformId) {
+    return { error: 'No chat to send the card to. Pass `to` with a channel destination name.' };
+  }
+  const thread = resolveDestinationThread(channelType, platformId, reply);
+  const boundThread =
+    channelType === session.channel_type && platformId === session.platform_id ? session.thread_id : null;
+  return { channel_type: channelType, platform_id: platformId, thread_id: thread?.threadId ?? boundThread };
 }
 
 /**
@@ -195,7 +211,7 @@ export const askUserQuestion: McpToolDefinition = {
           description: 'Options for the user to choose from (string or {label, selectedLabel?, value?})',
         },
         timeout: { type: 'number', description: 'Timeout in seconds (default: 300)' },
-        to: { type: 'string', description: 'Optional channel destination name (e.g. telegram-mg-17971). Defaults to the current conversation.' },
+        to: { type: 'string', description: 'Optional channel destination name (e.g. telegram-mg-17971). Defaults to the chat of the message you are answering, else the chat this session is bound to; pass it to send the card elsewhere, or when there is no such chat.' },
       },
       required: ['title', 'question', 'options'],
     },
@@ -329,7 +345,7 @@ export const sendCard: McpToolDefinition = {
           description:
             'Plain-text version of the card for channels that render cards as text. Not related to buttons: send_card never renders callback buttons anywhere.',
         },
-        to: { type: 'string', description: 'Optional channel destination name (e.g. telegram-mg-17971). Defaults to the current conversation.' },
+        to: { type: 'string', description: 'Optional channel destination name (e.g. telegram-mg-17971). Defaults to the chat of the message you are answering, else the chat this session is bound to; pass it to send the card elsewhere, or when there is no such chat.' },
       },
       required: ['card'],
     },

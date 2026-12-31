@@ -2,9 +2,11 @@
 
 The two tools here solve different problems: `ask_user_question` forces a decision and waits for it; `send_card` displays structured content and moves on.
 
+Without `to`, both tools post in the chat of the message you are answering. If that message did not come from a chat (another agent, a scheduled task), they post in the chat this session is bound to; if there is none, they return an error and send nothing. Pass `to` with a channel destination name to post somewhere else.
+
 ### Asking a multiple-choice question (`ask_user_question`)
 
-`mcp__nanoclaw__ask_user_question({ title, question, options, timeout? })` presents the user with a set of choices and **blocks your turn** until they tap one or the timeout expires (default: 300 seconds). Returns their chosen value.
+`mcp__nanoclaw__ask_user_question({ title, question, options, timeout?, to? })` presents the user with a set of choices and **blocks your turn** until they tap one or the timeout expires (default: 300 seconds). Returns their chosen value.
 
 `options` can be plain strings or `{ label, selectedLabel?, value? }` objects:
 - `label` — the button text shown before selection
@@ -15,7 +17,7 @@ Use this when you genuinely cannot proceed without a decision. For free-text inp
 
 ### Structured cards (`send_card`)
 
-`mcp__nanoclaw__send_card({ card, fallbackText? })` renders a structured card and **returns immediately** — it does not pause your turn or collect a response.
+`mcp__nanoclaw__send_card({ card, fallbackText?, to? })` renders a structured card and **returns immediately** — it does not pause your turn or collect a response.
 
 `card` supports: `title`, `description`, `children` (strings, objects with a `text` field, or the parts below), and top-level `actions`. Each action needs a non-empty `label` and a `url` that is a web link (http or https, like `https://example.com`) and renders as a link button. Invalid actions are dropped before the card is sent and the tool result tells you how many — that includes a placeholder such as `#`, and other schemes such as `mailto:` or `tel:`, which not every chat platform renders as a link button. If you want a button the user can act on, that is `ask_user_question`, not a fake link. An action's optional `style` is `primary`, `danger` or `default`; any other value still renders, as `default`. Nested action blocks are unsupported. `send_card` never renders callback buttons; if you want a button the user can click, use `ask_user_question`. `fallbackText` is the plain-text version used on channels that render cards as text; it has nothing to do with buttons.
 
