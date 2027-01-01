@@ -24,6 +24,12 @@
  *   adapter → bridge  title {id, title}                     (nothing on failure)
  *   bridge → adapter  telegram_notify {id, chatId, title, preview, ts}
  *   adapter → bridge  telegram_notify_ack {id}              (sent on Telegram)
+ *   adapter → bridge  session_usage {utilization, resetsAt, observedAt}
+ *                     (Claude 5-hour session: `utilization` is the share used, 0..1;
+ *                     `resetsAt` and `observedAt` are Unix milliseconds, `observedAt`
+ *                     being when the agent runner got the figure. No id, no reply; a
+ *                     bridge that does not know it answers `unsupported_type`, only
+ *                     logged here. See modules/session-usage/bridge.ts.)
  *   both ways         ping / pong (JSON), plus native WS ping frames
  *   adapter → bridge  choice_request {id, sessionId?, title, question, options: [{label, value}], kind?}
  *   bridge → adapter  choice_response {id, sessionId?, value}   (a button click)
@@ -91,6 +97,9 @@
  *  - A telegram_notify is acked only once Telegram has accepted it; on failure
  *    there is no ack and the bridge retries. Sent ids are remembered, so a
  *    retry after a lost ack is acked again without a second message.
+ *  - The latest session_usage (highest `observedAt`, whichever agent sent it) is
+ *    kept in memory and sent first on every (re)connection; while disconnected
+ *    a new figure is only kept, never queued or retried.
  *  - deliver() throws while disconnected, which puts the outbound row on the
  *    host's delivery retry path instead of silently dropping it. agent_message
  *    ids derive from the host's deliveryId, so a retry is idempotent on the bridge.
@@ -105,6 +114,7 @@ import { getRecentThreadIds } from '../db/sessions.js';
 import { envValue } from '../env.js';
 import { log } from '../log.js';
 import type { ResponseOutcome } from '../response-registry.js';
+import { setSessionUsageSink, type SessionUsage } from '../modules/session-usage/bridge.js';
 import {
   getMirrorInboundHandler,
   getTelegramNotifyHandler,
@@ -398,6 +408,22 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
     }
   }
 
+  /** Newest session_usage seen (by observedAt), kept for the next connection. */
+  let latestUsage: SessionUsage | null = null;
+  const usageFrame = (u: SessionUsage) => ({
+    type: 'session_usage',
+    utilization: u.utilization,
+    resetsAt: u.resetsAt,
+    observedAt: u.observedAt,
+  });
+
+  /** Keep the newest figure and send it now if the link is up; never throws, never retries. */
+  function noteSessionUsage(usage: SessionUsage): void {
+    if (latestUsage && usage.observedAt < latestUsage.observedAt) return;
+    latestUsage = usage;
+    sendFrame(usageFrame(usage));
+  }
+
   function sendOrKeep(frame: Record<string, unknown>): void {
     if (!sendFrame(frame)) unsent.push(frame);
   }
@@ -442,6 +468,7 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
       // Capabilities last as long as the connection that declared them.
       if (opts.stopTurn) sendFrame({ type: 'hello', capabilities: ['cancel'] });
       for (const frame of unsent.splice(0)) sendOrKeep(frame);
+      if (latestUsage) sendFrame(usageFrame(latestUsage));
       heartbeatTimer = setInterval(() => {
         if (Date.now() - lastSeen > heartbeatMs * 2.5) {
           log.warn('Nanodeck: link silent, dropping connection', { host: bridgeHost });
@@ -1045,6 +1072,7 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
 
     async setup(setup: ChannelSetup): Promise<void> {
       config = setup;
+      setSessionUsageSink(noteSessionUsage);
       stopped = false;
       failures = 0;
       abort = new AbortController();
@@ -1060,6 +1088,7 @@ export function createNanodeckAdapter(opts: NanodeckOptions): NanodeckAdapter {
     },
 
     async teardown(): Promise<void> {
+      setSessionUsageSink(null);
       stopped = true;
       abort.abort();
       if (sweepTimer) clearInterval(sweepTimer);

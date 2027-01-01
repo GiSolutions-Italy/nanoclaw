@@ -176,6 +176,12 @@ export type ProviderEvent =
   | { type: 'text'; text: string }
   | { type: 'error'; message: string; retryable: boolean; classification?: string }
   | { type: 'progress'; message: string }
+  /**
+   * Consumption of the 5-hour session window, validated by the provider:
+   * `utilization` is the used share (0..1), `resetsAt` Unix milliseconds.
+   * Telemetry: it never counts as agent output.
+   */
+  | { type: 'session_usage'; utilization: number; resetsAt: number }
   | { type: 'file'; path: string }
   /**
    * Liveness signal. Providers MUST yield this on every underlying SDK

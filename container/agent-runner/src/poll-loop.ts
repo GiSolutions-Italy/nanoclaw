@@ -414,6 +414,9 @@ export async function processQuery(
   // never re-matched. Dropped at the turn boundary: a block that never
   // closes anywhere is the wrap-nudge's job, not the buffer's.
   let midTurnTail = '';
+  // Last 5-hour session usage written this turn ("utilization:resetsAt"), so
+  // an unchanged value is written once per turn. Reset at the turn boundary.
+  let lastUsageKey: string | null = null;
   // Prompt queue for the exchange hook — each result event consumes the
   // oldest unanswered prompt. Retries append the original user prompt at
   // their position in the provider input queue.
@@ -595,6 +598,12 @@ export async function processQuery(
         // effectively orphaned and the next message started a blank
         // Claude session with no prior context.
         setContinuation(providerName, event.continuation);
+      } else if (event.type === 'session_usage') {
+        const key = `${event.utilization}:${event.resetsAt}`;
+        if (key !== lastUsageKey) {
+          lastUsageKey = key;
+          await writeSessionUsage(event.utilization, event.resetsAt);
+        }
       } else if (event.type === 'text') {
         // Assistant text emitted mid-turn (e.g. between tool calls). The
         // final result only carries the LAST assistant text, so complete
@@ -709,6 +718,7 @@ export async function processQuery(
         turnStartSeq = maxOutboundSeq();
         midTurnTail = '';
         nudgedWindow = undefined;
+        lastUsageKey = null;
         const next = queuedTurns.shift();
         if (next) adoptTurn(next);
         else answering = false;
@@ -776,6 +786,23 @@ function notifyExchangeComplete(
     hook(exchange);
   } catch (err) {
     log(`onExchangeComplete failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+/**
+ * Hand the 5-hour session usage to the host as a destination-less system row
+ * (`session_usage`). It is not a chat row, so it never counts as a reply and
+ * wakes nobody. Best effort: a failed write is logged and the turn goes on.
+ */
+async function writeSessionUsage(utilization: number, resetsAt: number): Promise<void> {
+  try {
+    await writeMessageOut({
+      id: generateId(),
+      kind: 'system',
+      content: JSON.stringify({ action: 'session_usage', utilization, resetsAt, observedAt: Date.now() }),
+    });
+  } catch (err) {
+    log(`session_usage not written: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
