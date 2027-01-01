@@ -813,3 +813,50 @@ describe('task-run turn wiring (real processQuery)', () => {
     // diagnostic throw above (observed consistently on CI-hosted runners).
   }, 20_000);
 });
+
+describe('session_usage events', () => {
+  function usageQuery(events: ProviderEvent[]): AgentQuery {
+    async function* gen(): AsyncGenerator<ProviderEvent> {
+      yield { type: 'init', continuation: 'sess-1' };
+      for (const event of events) yield event;
+    }
+    return { push: () => {}, end: () => {}, events: gen(), abort: () => {} };
+  }
+  const usage = (utilization: number, resetsAt: number): ProviderEvent => ({ type: 'session_usage', utilization, resetsAt });
+  const rows = () => getUndeliveredMessages().filter((r) => JSON.parse(r.content).action === 'session_usage');
+
+  it('writes one destination-less system row with the three numbers', async () => {
+    const before = Date.now();
+    await processQuery(
+      usageQuery([usage(0.42, 1_798_770_000_000), { type: 'result', text: null }]),
+      ERR_ROUTING, ['m1'], 'claude', undefined, 'prompt', undefined,
+    );
+    const out = getUndeliveredMessages();
+    expect(out).toHaveLength(1);
+    expect(out[0].kind).toBe('system');
+    expect(out[0].platform_id).toBeNull();
+    expect(out[0].channel_type).toBeNull();
+    const content = JSON.parse(out[0].content);
+    expect(Object.keys(content).sort()).toEqual(['action', 'observedAt', 'resetsAt', 'utilization']);
+    expect(content.utilization).toBe(0.42);
+    expect(content.resetsAt).toBe(1_798_770_000_000);
+    expect(content.observedAt).toBeGreaterThanOrEqual(before);
+    expect(content.observedAt).toBeLessThanOrEqual(Date.now());
+  });
+
+  it('does not rewrite an unchanged value within a turn, but writes a changed one', async () => {
+    await processQuery(
+      usageQuery([usage(0.1, 1_798_770_000_000), usage(0.1, 1_798_770_000_000), usage(0.2, 1_798_770_000_000), { type: 'result', text: null }]),
+      ERR_ROUTING, ['m1'], 'claude', undefined, 'prompt', undefined,
+    );
+    expect(rows().map((r) => JSON.parse(r.content).utilization)).toEqual([0.1, 0.2]);
+  });
+
+  it('writes nothing without a usage event, and the turn still ends normally', async () => {
+    await processQuery(
+      usageQuery([{ type: 'activity' }, { type: 'result', text: null }]),
+      ERR_ROUTING, ['m1'], 'claude', undefined, 'prompt', undefined,
+    );
+    expect(getUndeliveredMessages()).toHaveLength(0);
+  });
+});

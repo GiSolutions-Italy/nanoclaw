@@ -468,11 +468,33 @@ is defined in `src/modules/telegram-mirror/bridge.ts`.
 | adapter → bridge | `title {id, title}` | At most 5 words; not sent on failure |
 | bridge → adapter | `telegram_notify {id, chatId, title, preview, ts}` | Post a notification on Telegram |
 | adapter → bridge | `telegram_notify_ack {id}` | Notification sent |
+| adapter → bridge | `session_usage {utilization, resetsAt, observedAt}` | [Claude 5-hour session usage](#session-usage); no id, no reply |
 | both | `ping` / `pong` | Heartbeat, in addition to native WebSocket pings |
 | bridge → adapter | `error {code, message, id?}` | Logged; the socket stays open. A rejected card is resent as text |
 
 `attachment`, `choice`, `card`, `voice` (reserved) and unknown types are ignored. So are
 binary frames. Incoming frames are capped at 64 KiB.
+
+## Session usage
+
+The adapter tells the bridge how much of the Claude 5-hour session is used:
+
+```json
+{"type": "session_usage", "utilization": 0.42, "resetsAt": 1798770000000, "observedAt": 1798760000000}
+```
+
+- `utilization` is the share used, 0 to 1. `resetsAt` and `observedAt` are Unix
+  milliseconds; `observedAt` is when the agent runner received the figure.
+- The figure comes from the SDK's rate-limit events during agent turns (no extra
+  request to Claude). The frame has no id and gets no reply. A bridge that does
+  not know it answers `error {code: "unsupported_type"}`, which is only logged.
+- The host forwards only these three validated numbers (see
+  `src/modules/session-usage/`). Nothing is sent when the event carries no
+  5-hour data or the values are invalid.
+- The adapter keeps the latest figure in memory, by `observedAt` across all
+  agents, and sends it first on every (re)connection. While the bridge is
+  unreachable a figure is kept, never queued or retried; with Nanodeck not
+  configured it is dropped.
 
 ## Attachments
 

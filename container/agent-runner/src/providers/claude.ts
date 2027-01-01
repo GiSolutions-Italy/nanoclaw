@@ -68,6 +68,40 @@ export function classifyRateLimitEvent(
   };
 }
 
+const isFraction = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1;
+const isEpoch = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0;
+
+/**
+ * The 5-hour session window of a `rate_limit_event`, or null.
+ *
+ * `rate_limit_info.unifiedWindows.five_hour` exists in the SDK binary but not
+ * in its public types or in our recordings, so it is read defensively. Without
+ * it, the event's own `utilization` counts, but only for `rateLimitType:
+ * 'five_hour'`. A window that is present but invalid yields nothing (no
+ * fallback). `utilization` is the used share (0..1); `resetsAt` comes back in
+ * milliseconds (the SDK reports Unix seconds; the same <1e12 rule as
+ * classifyRateLimitEvent). Pure: no I/O.
+ */
+export function extractSessionUsage(info: unknown): { utilization: number; resetsAt: number } | null {
+  if (!info || typeof info !== 'object') return null;
+  const raw = info as { unifiedWindows?: unknown; rateLimitType?: unknown; utilization?: unknown; resetsAt?: unknown };
+  const windows = raw.unifiedWindows;
+  const fiveHour =
+    windows && typeof windows === 'object' ? (windows as Record<string, unknown>).five_hour : undefined;
+  let candidate: { utilization?: unknown; resetsAt?: unknown } | null = null;
+  if (fiveHour !== undefined && fiveHour !== null) {
+    if (typeof fiveHour !== 'object') return null;
+    candidate = fiveHour as { utilization?: unknown; resetsAt?: unknown };
+  } else if (raw.rateLimitType === 'five_hour') {
+    candidate = raw;
+  }
+  if (!candidate || !isFraction(candidate.utilization) || !isEpoch(candidate.resetsAt)) return null;
+  return {
+    utilization: candidate.utilization,
+    resetsAt: candidate.resetsAt < 1e12 ? candidate.resetsAt * 1000 : candidate.resetsAt,
+  };
+}
+
 export { SDK_DISALLOWED_TOOLS, TOOL_ALLOWLIST } from './claude-config.js';
 
 interface SDKUserMessage {
@@ -397,6 +431,10 @@ export class ClaudeProvider implements AgentProvider {
           //   otherwise         → a transient window limit that resets.
           const info = (message as { rate_limit_info?: SdkRateLimitInfo }).rate_limit_info;
           const blocked = classifyRateLimitEvent(info);
+          // Consumption of the 5-hour session, for the dashboard. Telemetry
+          // only: it never changes what happens below.
+          const usage = extractSessionUsage(info);
+          if (usage) yield { type: 'session_usage', ...usage };
           if (!blocked) {
             // Informational ('allowed' / 'allowed_warning') — never kill the turn.
             if (info?.status === 'allowed_warning') {

@@ -8,7 +8,7 @@
  * the SDK tells us whether it's a transient window limit or genuinely no credits.
  */
 import { describe, expect, it } from 'bun:test';
-import { classifyRateLimitEvent } from './claude.js';
+import { classifyRateLimitEvent, extractSessionUsage } from './claude.js';
 
 describe('classifyRateLimitEvent', () => {
   it('ignores informational events — the turn must not be disturbed', () => {
@@ -44,5 +44,51 @@ describe('classifyRateLimitEvent', () => {
     const byOverage = classifyRateLimitEvent({ status: 'rejected', overageDisabledReason: 'out_of_credits' });
     expect(byOverage!.classification).toBe('quota');
     expect(byOverage!.message).toContain('Out of credits');
+  });
+});
+
+describe('extractSessionUsage', () => {
+  it('reads unifiedWindows.five_hour, converting resetsAt seconds to ms', () => {
+    const info = {
+      status: 'allowed',
+      unifiedWindows: { five_hour: { utilization: 0.42, resetsAt: 1_798_770_000 } },
+    };
+    expect(extractSessionUsage(info)).toEqual({ utilization: 0.42, resetsAt: 1_798_770_000_000 });
+  });
+
+  it('accepts 0 and 1 and a resetsAt already in ms', () => {
+    expect(extractSessionUsage({ unifiedWindows: { five_hour: { utilization: 0, resetsAt: 1_798_770_000_000 } } })).toEqual(
+      { utilization: 0, resetsAt: 1_798_770_000_000 },
+    );
+    expect(extractSessionUsage({ unifiedWindows: { five_hour: { utilization: 1, resetsAt: 1_798_770_000 } } })).not.toBeNull();
+  });
+
+  it('falls back to the top-level fields only for the five_hour window', () => {
+    expect(extractSessionUsage({ rateLimitType: 'five_hour', utilization: 0.3, resetsAt: 1_798_770_000 })).toEqual({
+      utilization: 0.3,
+      resetsAt: 1_798_770_000_000,
+    });
+    expect(extractSessionUsage({ rateLimitType: 'seven_day', utilization: 0.3, resetsAt: 1_798_770_000 })).toBeNull();
+    expect(extractSessionUsage({ utilization: 0.3, resetsAt: 1_798_770_000 })).toBeNull();
+  });
+
+  it('prefers the five_hour window over the top level, and does not fall back from an invalid one', () => {
+    const top = { rateLimitType: 'five_hour', utilization: 0.9, resetsAt: 1_798_770_000 };
+    expect(extractSessionUsage({ ...top, unifiedWindows: { five_hour: { utilization: 0.1, resetsAt: 1_798_771_000 } } }))
+      .toEqual({ utilization: 0.1, resetsAt: 1_798_771_000_000 });
+    expect(extractSessionUsage({ ...top, unifiedWindows: { five_hour: { utilization: 5, resetsAt: 1_798_771_000 } } }))
+      .toBeNull();
+  });
+
+  it('returns nothing without data or with invalid values', () => {
+    expect(extractSessionUsage(undefined)).toBeNull();
+    expect(extractSessionUsage({ status: 'allowed' })).toBeNull();
+    expect(extractSessionUsage({ unifiedWindows: {} })).toBeNull();
+    expect(extractSessionUsage({ unifiedWindows: { five_hour: 'x' } })).toBeNull();
+    for (const bad of [{ utilization: '0.4', resetsAt: 1_798_770_000 }, { utilization: -0.1, resetsAt: 1_798_770_000 },
+      { utilization: 1.01, resetsAt: 1_798_770_000 }, { utilization: NaN, resetsAt: 1_798_770_000 },
+      { utilization: 0.4, resetsAt: 'soon' }, { utilization: 0.4, resetsAt: 0 }, { utilization: 0.4 }]) {
+      expect(extractSessionUsage({ unifiedWindows: { five_hour: bad } })).toBeNull();
+    }
   });
 });
